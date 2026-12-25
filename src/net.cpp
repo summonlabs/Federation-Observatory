@@ -26,6 +26,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -70,7 +71,7 @@ Status shut_native(NativeSocket socket) noexcept {
 
 void set_nonblocking(NativeSocket socket, bool enabled) noexcept {
   u_long mode = enabled ? 1ul : 0ul;
-  ::ioctlsocket(socket, FIONBIO, &mode);
+  ::ioctlsocket(socket, static_cast<long>(FIONBIO), &mode);
 }
 
 void set_reuse_address(NativeSocket socket) noexcept {
@@ -169,13 +170,13 @@ Status shutdown_sockets() {
 
 Socket::~Socket() { close(); }
 
-Socket::Socket(Socket&& other) noexcept : handle_(other.handle_) { other.handle_ = kInvalidSocket; }
+Socket::Socket(Socket&& other) noexcept : handle_(other.handle_) { other.handle_ = static_cast<std::intptr_t>(kInvalidSocket); }
 
 Socket& Socket::operator=(Socket&& other) noexcept {
   if (this != &other) {
     close();
     handle_ = other.handle_;
-    other.handle_ = kInvalidSocket;
+    other.handle_ = static_cast<std::intptr_t>(kInvalidSocket);
   }
   return *this;
 }
@@ -194,6 +195,16 @@ Status Socket::shutdown_send() noexcept {
     return Status::success();
   }
   return shut_native(static_cast<NativeSocket>(handle_));
+}
+
+void Socket::abort() const noexcept {
+  if (valid()) {
+#ifdef _WIN32
+    ::shutdown(static_cast<NativeSocket>(handle_), SD_BOTH);
+#else
+    ::shutdown(static_cast<NativeSocket>(handle_), SHUT_RDWR);
+#endif
+  }
 }
 
 Status Socket::set_nodelay(bool enabled) noexcept {
@@ -292,7 +303,11 @@ Result<std::size_t> Socket::read_some(void* buffer, std::size_t length, int poll
     return Error(ErrorCode::ProtocolViolation, "select failed on read", error_text(error));
   }
   const std::size_t chunk = std::min<std::size_t>(length, kMaxTransferChunk);
+#ifdef _WIN32
   const int received = ::recv(socket, static_cast<char*>(buffer), static_cast<int>(chunk), 0);
+#else
+  const auto received = ::recv(socket, buffer, chunk, 0);
+#endif
   if (received == 0) {
     return Error(ErrorCode::ConnectionClosed, "peer closed the connection");
   }
@@ -322,8 +337,17 @@ Status Socket::write_all(const void* data, std::size_t length) noexcept {
   std::size_t offset = 0;
   while (offset < length) {
     const std::size_t chunk = std::min<std::size_t>(length - offset, kMaxTransferChunk);
+#ifdef _WIN32
     const int sent = ::send(socket, reinterpret_cast<const char*>(bytes + offset),
                             static_cast<int>(chunk), 0);
+#else
+    // A peer that has gone is an error of this connection, not a SIGPIPE for the process.
+#ifdef MSG_NOSIGNAL
+    const auto sent = ::send(socket, bytes + offset, chunk, MSG_NOSIGNAL);
+#else
+    const auto sent = ::send(socket, bytes + offset, chunk, 0);
+#endif
+#endif
     if (sent > 0) {
       offset += static_cast<std::size_t>(sent);
       continue;
@@ -410,7 +434,12 @@ Result<TcpListener> TcpListener::bind(const std::string& host, std::uint16_t por
     return Error(ErrorCode::Internal, "could not create listening socket", detail);
   }
   set_reuse_address(socket);
-  if (::bind(socket, result->ai_addr, static_cast<int>(result->ai_addrlen)) == kSocketError) {
+#ifdef _WIN32
+  const int bound = ::bind(socket, result->ai_addr, static_cast<int>(result->ai_addrlen));
+#else
+  const int bound = ::bind(socket, result->ai_addr, result->ai_addrlen);
+#endif
+  if (bound == kSocketError) {
     const std::string detail = error_text(last_error());
     ::freeaddrinfo(result);
     close_native(socket);
@@ -429,6 +458,9 @@ Result<TcpListener> TcpListener::bind(const std::string& host, std::uint16_t por
 #else
   socklen_t length = static_cast<socklen_t>(sizeof(local));
 #endif
+  // Several threads may wait for one connection: only one of them gets it, and the others
+  // must return to their loop instead of blocking inside accept().
+  set_nonblocking(socket, true);
   TcpListener listener;
   if (::getsockname(socket, reinterpret_cast<sockaddr*>(&local), &length) == 0 &&
       local.ss_family == AF_INET) {
@@ -482,6 +514,7 @@ Result<Socket> TcpListener::accept(int poll_millis) noexcept {
     }
     return Error(ErrorCode::ProtocolViolation, "accept failed", error_text(error));
   }
+  set_nonblocking(accepted, false);
   return Socket(static_cast<std::intptr_t>(accepted));
 }
 
@@ -503,7 +536,12 @@ Result<Socket> connect(const std::string& host, std::uint16_t port) {
     ::freeaddrinfo(result);
     return Error(ErrorCode::Internal, "could not create socket", detail);
   }
-  if (::connect(socket, result->ai_addr, static_cast<int>(result->ai_addrlen)) == kSocketError) {
+#ifdef _WIN32
+  const int joined = ::connect(socket, result->ai_addr, static_cast<int>(result->ai_addrlen));
+#else
+  const int joined = ::connect(socket, result->ai_addr, result->ai_addrlen);
+#endif
+  if (joined == kSocketError) {
     const std::string detail = error_text(last_error());
     ::freeaddrinfo(result);
     close_native(socket);

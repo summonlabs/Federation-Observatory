@@ -80,6 +80,7 @@ set(FO_PUBLIC_HEADERS
   include/federation_observatory/version.hpp
   include/federation_observatory/export.hpp
   include/federation_observatory/errors.hpp
+  include/federation_observatory/capability_key.hpp
   include/federation_observatory/ids.hpp
   include/federation_observatory/codec.hpp
   include/federation_observatory/bounds.hpp
@@ -129,6 +130,12 @@ set(FO_SOURCES
   src/synthetic.cpp
   src/hardware.cpp)
 
+if(WIN32 AND FO_LIBRARY_TYPE STREQUAL "SHARED")
+  # Windows looks for a DLL next to the program that uses it, so the programs and the
+  # library share one directory in this configuration.
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin)
+endif()
+
 add_library(FederationObservatory ${FO_LIBRARY_TYPE} ${FO_SOURCES} ${FO_PUBLIC_HEADERS})
 add_library(SummonSoftwareLabs::FederationObservatory ALIAS FederationObservatory)
 
@@ -143,9 +150,6 @@ fo_apply_warnings(FederationObservatory)
 fo_apply_sanitizers(FederationObservatory)
 
 target_compile_definitions(FederationObservatory PRIVATE FO_BUILDING_LIBRARY=1)
-if(FO_LIBRARY_TYPE STREQUAL "SHARED")
-  target_compile_definitions(FederationObservatory PUBLIC FO_USE_SHARED=1 PRIVATE FO_BUILD_SHARED=1)
-endif()
 
 # ws2_32 provides the sockets; iphlpapi provides the real adapter inventory the host
 # probe reports. Both are Windows system libraries, so they do not become a portable
@@ -159,6 +163,7 @@ set_target_properties(FederationObservatory PROPERTIES
   SOVERSION ${PROJECT_VERSION_MAJOR}
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   OUTPUT_NAME "FederationObservatory")
 
 # ---------------------------------------------------------------------------

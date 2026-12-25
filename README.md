@@ -269,7 +269,7 @@ coordinator epoch, the federation and cluster generations, the capability and ev
 generations, and a monotonic sequence number.
 
 * A dead publisher permanently loses authority for that boot identity; a replacement process must
-  register under a fresh boot identity.
+  register under a fresh, higher boot identity, which ends the authority of the lower ones.
 * A frame stamped with an older coordinator epoch is refused.
 * A sequence number older than the accepted watermark is refused as a regression.
 * An accepted sequence number re-used for different content is refused as a conflicting duplicate.
@@ -378,14 +378,14 @@ build/tests/fo-tests                            # --verbose, --list, --filter=<s
 ```
 
 No test timeout is configured anywhere: a test that hangs is a defect to diagnose, not something
-to bound away. The suite contains 155 tests in 18 files: foundation and codec, capability,
+to bound away. The suite contains 211 tests in 17 files: foundation and codec, capability,
 compatibility, placement and rejection attribution, stranded capacity, fragmentation, migration,
 portability, drift, observatory semantics, protocol adversarial, persistence adversarial, seeded
 property tests, deterministic concurrency, the synthetic backend, real hardware validation and the
 multiprocess proofs.
 
 ```
-155 passed, 0 failed, 155 total
+211 passed, 0 failed, 211 total
 ```
 
 Release, Debug and AddressSanitizer configurations all pass the whole suite. The sanitizer

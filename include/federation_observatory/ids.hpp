@@ -7,6 +7,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "federation_observatory/capability_key.hpp"
 #include "federation_observatory/codec.hpp"
 #include "federation_observatory/errors.hpp"
 #include "federation_observatory/export.hpp"

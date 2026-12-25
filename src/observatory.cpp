@@ -10,12 +10,16 @@
 // a locked region. With one lock there is no lock-ordering cycle to get wrong.
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -72,6 +76,77 @@ std::string published_digest(Record record) {
   record.stamp = ObservationStamp{};
   record.evidence = EvidenceList{};
   return codec::digest_record(record);
+}
+
+/// Encodes a record and reads it back. A record that does not survive its own codec would
+/// make every later save, or the load of everything saved with it, fail as a whole.
+template <class Record, class Encode, class Decode>
+Status round_trips(const Record& record, Encode encode, Decode decode) {
+  Encoder encoder;
+  encode(encoder, record);
+  if (encoder.failed()) {
+    return encoder.error();
+  }
+  const std::vector<std::uint8_t> bytes = encoder.take();
+  Decoder decoder(bytes.data(), bytes.size(), kMaxPersistenceBytes);
+  const auto decoded = decode(decoder);
+  if (!decoded.ok()) {
+    return decoded.error();
+  }
+  return Status::success();
+}
+
+Status check_storable(const FederationRecord& r) {
+  return round_trips(r, codec::encode_federation, codec::decode_federation);
+}
+Status check_storable(const SiteRecord& r) {
+  return round_trips(r, codec::encode_site, codec::decode_site);
+}
+Status check_storable(const ClusterRecord& r) {
+  return round_trips(r, codec::encode_cluster, codec::decode_cluster);
+}
+Status check_storable(const AcceleratorClassRecord& r) {
+  return round_trips(r, codec::encode_accelerator_class, codec::decode_accelerator_class);
+}
+Status check_storable(const RuntimeRecord& r) {
+  return round_trips(r, codec::encode_runtime, codec::decode_runtime);
+}
+Status check_storable(const BackendRecord& r) {
+  return round_trips(r, codec::encode_backend, codec::decode_backend);
+}
+Status check_storable(const DomainRecord& r) {
+  return round_trips(r, codec::encode_domain, codec::decode_domain);
+}
+Status check_storable(const PolicyRecord& r) {
+  return round_trips(r, codec::encode_policy, codec::decode_policy);
+}
+Status check_storable(const ArtifactRecord& r) {
+  return round_trips(r, codec::encode_artifact, codec::decode_artifact);
+}
+Status check_storable(const WorkloadClassRecord& r) {
+  return round_trips(r, codec::encode_workload_class, codec::decode_workload_class);
+}
+Status check_storable(const WorkloadRecord& r) {
+  return round_trips(r, codec::encode_workload, codec::decode_workload);
+}
+Status check_storable(const PlacementRecord& r) {
+  return round_trips(r, codec::encode_placement, codec::decode_placement);
+}
+Status check_storable(const MigrationRecord& r) {
+  return round_trips(r, codec::encode_migration, codec::decode_migration);
+}
+Status check_storable(const PortabilityAssessment& r) {
+  return round_trips(r, codec::encode_portability, codec::decode_portability);
+}
+
+/// Capability sets compare by their encoded form: an integer read back from the wire or
+/// from disk has lost its signedness tag but not its value.
+bool same_capabilities(const CapabilitySet& a, const CapabilitySet& b) {
+  Encoder left;
+  Encoder right;
+  codec::encode_capability_set(left, a);
+  codec::encode_capability_set(right, b);
+  return !left.failed() && !right.failed() && left.bytes() == right.bytes();
 }
 
 }  // namespace
@@ -198,11 +273,20 @@ class FederationObservatory::Impl {
   std::map<WorkloadId, PlacementId> latest_placement;
   std::map<MigrationId, MigrationRecord> migrations;
   std::map<WorkloadId, MigrationId> latest_migration;
-  std::map<WorkloadId, MigrationId> superseded_migrations;
+  /// Every migration that was ever superseded; none of them accepts an event again.
+  std::set<MigrationId> superseded_migrations;
   std::map<PortabilityKey, PortabilityAssessment> portability;
   std::vector<AggregateFindingRecord> aggregate_findings;
 
-  mutable ObservatoryStats stats;
+  ObservatoryStats stats;
+  /// Snapshots are taken under the shared lock, so many threads count here at once.
+  mutable std::atomic<std::uint64_t> snapshots_created{0};
+
+  /// Totals behind max_capability_entries, max_capacity_records and
+  /// max_history_per_federation.
+  std::size_t capability_entries = 0;
+  std::size_t capacity_records = 0;
+  std::map<FederationId, std::size_t> history_records;
 
   [[nodiscard]] ObservationStamp stamp_for(const PublicationContext& ctx) const {
     ObservationStamp stamp;
@@ -230,6 +314,115 @@ class FederationObservatory::Impl {
       stats.publications_fenced += 1;
     }
     return Error(code, std::move(detail));
+  }
+
+  /// True when a newer boot identity of the same publisher has registered. The older
+  /// process was replaced, and nothing it still sends may be accepted.
+  [[nodiscard]] bool boot_was_replaced(const PublisherId& publisher, BootGeneration boot) const {
+    for (auto it = publishers.upper_bound(PublisherKey{publisher, boot});
+         it != publishers.end() && it->first.first == publisher; ++it) {
+      // A watermark of zero marks a boot identity that was fenced before it ever registered.
+      if (!it->second.watermark.is_zero()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Forget boot identities that a newer boot identity of the same publisher has replaced.
+  /// They stay refused without their entry, so they must not use up the publisher bound.
+  void drop_replaced_boots() {
+    for (auto it = publishers.begin(); it != publishers.end();) {
+      if (boot_was_replaced(it->first.first, it->first.second)) {
+        it = publishers.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  /// Every record this boot identity produced stops being current.
+  void mark_records_stale(const PublisherId& publisher, BootGeneration boot) {
+    const auto mark = [&publisher, boot](auto& records) {
+      for (auto& entry : records) {
+        if (entry.second.currentness == Currentness::Current &&
+            entry.second.stamp.publisher == publisher &&
+            entry.second.stamp.publisher_boot == boot) {
+          entry.second.currentness = Currentness::Stale;
+        }
+      }
+    };
+    mark(federations);
+    mark(sites);
+    mark(clusters);
+    mark(accelerator_classes);
+    mark(runtimes);
+    mark(backends);
+    mark(domains);
+    mark(policies);
+    mark(artifacts);
+    mark(workload_classes);
+    mark(workloads);
+    mark(placements);
+    mark(migrations);
+    mark(portability);
+  }
+
+  /// Capacity and readiness belong to the cluster incarnation and to the publisher that
+  /// observed them; neither may come back as current on the word of another one.
+  void clear_dynamic_evidence(ClusterRecord& cluster) {
+    capacity_records -= cluster.capacity_pools.size();
+    cluster.capacity_pools.clear();
+    cluster.readiness = Readiness::Unknown;
+  }
+
+  /// Check the totals a record would add up to against the configured bounds.
+  template <class Record>
+  [[nodiscard]] Status check_totals(const Record& record, const Record* previous) const {
+    if constexpr (requires { record.capabilities.size(); }) {
+      const std::size_t kept =
+          capability_entries - (previous != nullptr ? previous->capabilities.size() : 0);
+      if (record.capabilities.size() > bounds.max_capability_entries ||
+          kept > bounds.max_capability_entries - record.capabilities.size()) {
+        return fail(ErrorCode::BoundExceeded, "the capability entry bound is exhausted");
+      }
+    }
+    if constexpr (requires { record.capacity_pools.size(); }) {
+      const std::size_t pools = record.capacity_pools.size();
+      const std::size_t kept =
+          capacity_records - (previous != nullptr ? previous->capacity_pools.size() : 0);
+      if (pools > bounds.max_pools_per_cluster) {
+        return fail(ErrorCode::BoundExceeded, "the cluster carries too many capacity pools");
+      }
+      if (pools > bounds.max_capacity_records || kept > bounds.max_capacity_records - pools) {
+        return fail(ErrorCode::BoundExceeded, "the capacity record bound is exhausted");
+      }
+    }
+    return Status::success();
+  }
+
+  template <class Record>
+  void count_totals(const Record& record, const Record* previous) {
+    if constexpr (requires { record.capabilities.size(); }) {
+      capability_entries -= previous != nullptr ? previous->capabilities.size() : 0;
+      capability_entries += record.capabilities.size();
+    }
+    if constexpr (requires { record.capacity_pools.size(); }) {
+      capacity_records -= previous != nullptr ? previous->capacity_pools.size() : 0;
+      capacity_records += record.capacity_pools.size();
+    }
+  }
+
+  [[nodiscard]] std::size_t history_of(const FederationId& federation) const {
+    const auto it = history_records.find(federation);
+    return it != history_records.end() ? it->second : 0;
+  }
+
+  void drop_history(const FederationId& federation) {
+    const auto it = history_records.find(federation);
+    if (it != history_records.end() && --it->second == 0) {
+      history_records.erase(it);
+    }
   }
 
   [[nodiscard]] AuthorityCheck check_authority(const PublicationContext& ctx) {
@@ -268,6 +461,22 @@ class FederationObservatory::Impl {
                                  ctx.coordinator_epoch.to_string() +
                                  "; this coordinator is at epoch " + coordinator_epoch_.to_string(),
                              &authority);
+      return check;
+    }
+    if (boot_was_replaced(ctx.publisher, ctx.boot)) {
+      check.failed = true;
+      check.failure = refuse(ErrorCode::StaleBoot,
+                             "publisher boot identity was replaced by a newer boot identity of the "
+                             "same publisher",
+                             &authority, true);
+      return check;
+    }
+    if (!authority.live) {
+      check.failed = true;
+      check.failure = refuse(ErrorCode::StaleBoot,
+                             "publisher boot identity is known but not registered with this "
+                             "coordinator incarnation; register it first",
+                             &authority, true);
       return check;
     }
     if (ctx.sequence < authority.watermark) {
@@ -350,6 +559,20 @@ class FederationObservatory::Impl {
       return refuse(valid.code(), valid.error().message() + " (" + valid.error().detail() + ")",
                     &authority);
     }
+    if constexpr (!std::is_same_v<Record, FederationRecord>) {
+      // A publisher that still works under an older federation generation describes a
+      // federation that no longer exists.
+      const auto known = federations.find(ctx.federation);
+      if (ctx.federation_generation.is_set() && known != federations.end() &&
+          ctx.federation_generation.older_than(known->second.generation)) {
+        return refuse(ErrorCode::StaleGeneration,
+                      std::string(label) + " publication targets federation generation " +
+                          ctx.federation_generation.to_string() +
+                          " but the current generation is " +
+                          known->second.generation.to_string(),
+                      &authority);
+      }
+    }
     const Status extra_status = extra(record);
     if (!extra_status.ok()) {
       return refuse(extra_status.code(),
@@ -381,6 +604,11 @@ class FederationObservatory::Impl {
       }
       record.currentness = Currentness::Current;
       record.stamp = stamp_for(ctx);
+      const Status admitted = admit(record, static_cast<const Record*>(nullptr));
+      if (!admitted.ok()) {
+        return refuse(admitted.code(), admitted.error().message(), &authority);
+      }
+      count_totals(record, static_cast<const Record*>(nullptr));
       map.emplace(record.id, std::move(record));
       snapshot_generation_ = snapshot_generation_.next();
       return finish(ctx, authority, IngestDisposition::Applied);
@@ -396,9 +624,30 @@ class FederationObservatory::Impl {
     }
     record.currentness = Currentness::Current;
     record.stamp = stamp_for(ctx);
+    const Status admitted = admit(record, &it->second);
+    if (!admitted.ok()) {
+      return refuse(admitted.code(), admitted.error().message(), &authority);
+    }
+    count_totals(record, &it->second);
     it->second = std::move(record);
     snapshot_generation_ = snapshot_generation_.next();
     return finish(ctx, authority, IngestDisposition::Applied);
+  }
+
+  /// The last check before a record is stored: it fits the bounds and can be read back.
+  template <class Record>
+  [[nodiscard]] Status admit(const Record& record, const Record* previous) {
+    const Status totals = check_totals(record, previous);
+    if (!totals.ok()) {
+      stats.bounds_rejections += 1;
+      return totals;
+    }
+    const Status storable = check_storable(record);
+    if (!storable.ok()) {
+      return fail(storable.code(),
+                  "the record cannot be stored: " + storable.error().message());
+    }
+    return Status::success();
   }
 
   // ------------------------------------------------------------------
@@ -433,6 +682,16 @@ class FederationObservatory::Impl {
         stats.sequence_regressions_rejected += 1;
         return refuse(ErrorCode::SequenceRegression, "registration sequence regressed", &authority);
       }
+      if (boot_was_replaced(ctx.publisher, ctx.boot)) {
+        return refuse(ErrorCode::StaleBoot,
+                      "publisher boot identity was replaced by a newer boot identity of the same "
+                      "publisher",
+                      &authority, true);
+      }
+      if (!authority.live) {
+        authority.registered_at = ctx.observed_at != 0 ? ctx.observed_at : now_unix_nanos();
+        snapshot_generation_ = snapshot_generation_.next();
+      }
       authority.live = true;
       authority.epoch = ctx.coordinator_epoch;
       authority.federation = ctx.federation;
@@ -440,15 +699,34 @@ class FederationObservatory::Impl {
       return finish(ctx, authority, IngestDisposition::Duplicate,
                     "publisher boot identity was already registered and remains live");
     }
-    if (publishers.size() >= bounds.max_publishers) {
-      stats.bounds_rejections += 1;
-      return Error(ErrorCode::BoundExceeded, "publisher bound is exhausted");
+    if (ctx.coordinator_epoch != coordinator_epoch_) {
+      return refuse(ErrorCode::StaleEpoch,
+                    "registration carries coordinator epoch " + ctx.coordinator_epoch.to_string() +
+                        "; this coordinator is at epoch " + coordinator_epoch_.to_string(),
+                    nullptr);
     }
+    if (boot_was_replaced(ctx.publisher, ctx.boot)) {
+      return refuse(ErrorCode::StaleBoot,
+                    "a newer boot identity of this publisher is already registered; a replacement "
+                    "process must present a newer boot identity",
+                    nullptr, true);
+    }
+    if (publishers.size() >= bounds.max_publishers) {
+      drop_replaced_boots();
+    }
+    // The boot identities this registration replaces make room for it.
+    std::size_t replaced = 0;
     std::size_t in_federation = 0;
     for (const auto& entry : publishers) {
-      if (entry.second.federation == ctx.federation) {
+      if (entry.first.first == ctx.publisher && entry.first.second < ctx.boot) {
+        ++replaced;
+      } else if (entry.second.live && entry.second.federation == ctx.federation) {
         ++in_federation;
       }
+    }
+    if (publishers.size() - replaced >= bounds.max_publishers) {
+      stats.bounds_rejections += 1;
+      return Error(ErrorCode::BoundExceeded, "publisher bound is exhausted");
     }
     if (in_federation >= bounds.max_publishers_per_federation) {
       stats.bounds_rejections += 1;
@@ -466,6 +744,14 @@ class FederationObservatory::Impl {
     authority.live = true;
     authority.evidence_class = ctx.evidence_class;
     PublisherAuthority& stored = publishers.emplace(key, std::move(authority)).first->second;
+    // The process behind every older boot identity of this publisher was replaced.
+    for (auto& entry : publishers) {
+      if (entry.first.first == ctx.publisher && entry.first.second < ctx.boot &&
+          entry.second.live) {
+        entry.second.live = false;
+        mark_records_stale(entry.first.first, entry.first.second);
+      }
+    }
     stats.publisher_registrations += 1;
     if (ctx.sequence > stored.watermark) {
       stored.watermark = ctx.sequence;
@@ -477,6 +763,9 @@ class FederationObservatory::Impl {
     result.watermark = stored.watermark;
     result.sequence_gap = stored.watermark.value() > 1 ? stored.watermark.value() - 1 : 0;
     stored.accepted += 1;
+    if (publishers.size() > bounds.max_publishers) {
+      drop_replaced_boots();
+    }
     stats.publications_applied += 1;
     snapshot_generation_ = snapshot_generation_.next();
     return result;
@@ -487,11 +776,24 @@ class FederationObservatory::Impl {
     if (publisher.empty() || !boot.is_set()) {
       return fail(ErrorCode::InvalidArgument, "fence requires a publisher and a boot identity");
     }
+    if (!is_valid_identifier(publisher.value())) {
+      return fail(ErrorCode::InvalidArgument, "fence names a malformed publisher identifier");
+    }
+    // The reason is stored with the fence and repeated in every refusal.
+    reason = truncate_with_marker(reason, 1024);
     const PublisherKey key{publisher, boot};
     const auto it = publishers.find(key);
     if (it == publishers.end()) {
       // Fencing a boot identity this incarnation has never seen is still recorded, so
       // that a replay from that identity can never be accepted later.
+      if (publishers.size() >= bounds.max_publishers) {
+        drop_replaced_boots();
+      }
+      if (publishers.size() >= bounds.max_publishers) {
+        stats.bounds_rejections += 1;
+        return fail(ErrorCode::BoundExceeded,
+                    "publisher bound is exhausted; the fence was NOT recorded");
+      }
       PublisherAuthority authority;
       authority.publisher = publisher;
       authority.boot = boot;
@@ -510,32 +812,7 @@ class FederationObservatory::Impl {
       stats.publisher_fences += 1;
     }
     authority.live = false;
-    // Every record this boot identity produced stops being current.
-    for (auto& entry : clusters) {
-      if (entry.second.stamp.publisher == publisher && entry.second.stamp.publisher_boot == boot) {
-        if (entry.second.currentness == Currentness::Current) {
-          entry.second.currentness = Currentness::Stale;
-        }
-      }
-    }
-    for (auto& entry : federations) {
-      if (entry.second.stamp.publisher == publisher && entry.second.stamp.publisher_boot == boot &&
-          entry.second.currentness == Currentness::Current) {
-        entry.second.currentness = Currentness::Stale;
-      }
-    }
-    for (auto& entry : sites) {
-      if (entry.second.stamp.publisher == publisher && entry.second.stamp.publisher_boot == boot &&
-          entry.second.currentness == Currentness::Current) {
-        entry.second.currentness = Currentness::Stale;
-      }
-    }
-    for (auto& entry : domains) {
-      if (entry.second.stamp.publisher == publisher && entry.second.stamp.publisher_boot == boot &&
-          entry.second.currentness == Currentness::Current) {
-        entry.second.currentness = Currentness::Stale;
-      }
-    }
+    mark_records_stale(publisher, boot);
     snapshot_generation_ = snapshot_generation_.next();
     return Status::success();
   }
@@ -694,6 +971,25 @@ class FederationObservatory::Impl {
     const auto previous = clusters.find(cluster_id);
     if (previous != clusters.end()) {
       previous_generation = previous->second.generation;
+      if (previous->second.currentness == Currentness::Current &&
+          previous_generation == incoming_generation) {
+        // Registering the same incarnation again describes its structure. Evidence that was
+        // published under a newer generation than the registration names, or under the
+        // generation it declares without content, is not taken back by it.
+        const ClusterRecord& stored = previous->second;
+        if (record.capability_generation.older_than(stored.capability_generation) ||
+            (record.capability_generation == stored.capability_generation &&
+             record.capabilities.empty())) {
+          record.capability_generation = stored.capability_generation;
+          record.capabilities = stored.capabilities;
+        }
+        if (record.capacity_generation.older_than(stored.capacity_generation) ||
+            (record.capacity_generation == stored.capacity_generation &&
+             record.capacity_pools.empty())) {
+          record.capacity_generation = stored.capacity_generation;
+          record.capacity_pools = stored.capacity_pools;
+        }
+      }
     }
     Result<IngestResult> outcome = register_structural(
         ctx, std::move(record), clusters, "cluster",
@@ -739,8 +1035,7 @@ class FederationObservatory::Impl {
       // therefore not evidence about this one.
       const auto it = clusters.find(cluster_id);
       if (it != clusters.end()) {
-        it->second.capacity_pools.clear();
-        it->second.readiness = Readiness::Unknown;
+        clear_dynamic_evidence(it->second);
         const Status note = it->second.evidence.add(
             Provenance::DerivedAnalysis, it->second.stamp.evidence_class, "observatory",
             Precision::Derived,
@@ -752,6 +1047,20 @@ class FederationObservatory::Impl {
       }
     }
     return outcome;
+  }
+
+  /// Evidence about a cluster is published under the cluster's own federation, whose
+  /// generation the context was checked against.
+  [[nodiscard]] Status check_cluster_scope(const PublicationContext& ctx,
+                                           const ClusterRecord& cluster) {
+    if (cluster.federation != ctx.federation) {
+      return fail(ErrorCode::InvalidArgument,
+                  "cluster " + cluster.id.value() + " belongs to federation " +
+                      cluster.federation.value() + " but the evidence was published under " +
+                      ctx.federation.value());
+    }
+    const FederationRecord* federation = nullptr;
+    return check_federation(ctx, federation);
   }
 
   Result<IngestResult> retire_cluster(const PublicationContext& ctx, const ClusterId& cluster,
@@ -767,6 +1076,10 @@ class FederationObservatory::Impl {
       return refuse(ErrorCode::NotFound, "cluster is not registered", &authority);
     }
     ClusterRecord& record = it->second;
+    const Status scope = check_cluster_scope(ctx, record);
+    if (!scope.ok()) {
+      return refuse(scope.code(), scope.error().message(), &authority);
+    }
     if (generation.is_set() && generation.older_than(record.generation)) {
       return refuse(ErrorCode::StaleGeneration,
                     "retirement targets cluster generation " + generation.to_string() +
@@ -776,7 +1089,15 @@ class FederationObservatory::Impl {
     if (record.currentness == Currentness::Retired) {
       return finish(ctx, authority, IngestDisposition::Duplicate, "cluster was already retired");
     }
-    record.generation = generation.is_set() ? generation : record.generation.next();
+    if (check.duplicate_sequence) {
+      return refuse(ErrorCode::Conflict,
+                    "sequence " + ctx.sequence.to_string() + " was already accepted",
+                    &authority);
+    }
+    // Naming the generation that retires must not leave it valid: a late registration of it
+    // would bring the cluster back.
+    record.generation =
+        generation.newer_than(record.generation) ? generation : record.generation.next();
     record.currentness = Currentness::Retired;
     record.readiness = Readiness::Retired;
     record.capacity_generation = record.capacity_generation.next();
@@ -806,16 +1127,15 @@ class FederationObservatory::Impl {
       return check.failure;
     }
     PublisherAuthority& authority = *check.authority;
-    const FederationRecord* federation = nullptr;
-    Status federation_status = check_federation(ctx, federation);
-    if (!federation_status.ok()) {
-      return refuse(federation_status.code(), federation_status.error().message(), &authority);
-    }
     const auto it = clusters.find(cluster);
     if (it == clusters.end()) {
       return refuse(ErrorCode::NotFound, "cluster is not registered", &authority);
     }
     ClusterRecord& record = it->second;
+    const Status scope = check_cluster_scope(ctx, record);
+    if (!scope.ok()) {
+      return refuse(scope.code(), scope.error().message(), &authority);
+    }
     if (record.currentness == Currentness::Retired) {
       return refuse(ErrorCode::Conflict, "cluster is retired and cannot receive evidence",
                     &authority);
@@ -844,14 +1164,7 @@ class FederationObservatory::Impl {
     // under a fixed generation is.
     const bool generation_established = !record.capabilities.empty();
     if (capability_generation == record.capability_generation && generation_established) {
-      CapabilitySet previous = record.capabilities;
-      const bool identical = previous.size() == capabilities.size() &&
-                             std::equal(previous.entries().begin(), previous.entries().end(),
-                                        capabilities.entries().begin(),
-                                        [](const CapabilityEntry& a, const CapabilityEntry& b) {
-                                          return a == b;
-                                        });
-      if (identical) {
+      if (same_capabilities(record.capabilities, capabilities)) {
         return finish(ctx, authority, IngestDisposition::Duplicate,
                       "identical capability publication for the same generation");
       }
@@ -861,19 +1174,34 @@ class FederationObservatory::Impl {
                     "conclusions can be invalidated",
                     &authority);
     }
-    if (cluster_generation.is_set() && cluster_generation.newer_than(record.generation)) {
-      record.generation = cluster_generation;
+    if (check.duplicate_sequence) {
+      return refuse(ErrorCode::Conflict,
+                    "sequence " + ctx.sequence.to_string() +
+                        " was already accepted with different content",
+                    &authority);
     }
-    for (const CapabilityEntry& entry : capabilities.entries()) {
-      if (!entry.key.valid()) {
-        return refuse(ErrorCode::InvalidArgument, "capability key is not valid", &authority);
-      }
+    const bool new_incarnation =
+        cluster_generation.is_set() && cluster_generation.newer_than(record.generation);
+    ClusterRecord updated = record;
+    if (new_incarnation) {
+      updated.generation = cluster_generation;
     }
-    record.capabilities = std::move(capabilities);
-    record.capability_generation = capability_generation;
-    record.evidence_generation = ctx.evidence_generation;
+    updated.capabilities = std::move(capabilities);
+    updated.capability_generation = capability_generation;
+    updated.evidence_generation = ctx.evidence_generation;
+    updated.stamp = stamp_for(ctx);
+    // Nothing was changed so far: a publication that is refused leaves no trace.
+    const Status admitted = admit(updated, &record);
+    if (!admitted.ok()) {
+      return refuse(admitted.code(), admitted.error().message(), &authority);
+    }
+    count_totals(updated, &record);
+    const bool was_current = record.currentness == Currentness::Current;
+    record = std::move(updated);
+    if (new_incarnation || !was_current) {
+      clear_dynamic_evidence(record);
+    }
     record.currentness = Currentness::Current;
-    record.stamp = stamp_for(ctx);
     snapshot_generation_ = snapshot_generation_.next();
     return finish(ctx, authority, IngestDisposition::Applied);
   }
@@ -888,16 +1216,15 @@ class FederationObservatory::Impl {
       return check.failure;
     }
     PublisherAuthority& authority = *check.authority;
-    const FederationRecord* federation = nullptr;
-    Status federation_status = check_federation(ctx, federation);
-    if (!federation_status.ok()) {
-      return refuse(federation_status.code(), federation_status.error().message(), &authority);
-    }
     const auto it = clusters.find(cluster);
     if (it == clusters.end()) {
       return refuse(ErrorCode::NotFound, "cluster is not registered", &authority);
     }
     ClusterRecord& record = it->second;
+    const Status scope = check_cluster_scope(ctx, record);
+    if (!scope.ok()) {
+      return refuse(scope.code(), scope.error().message(), &authority);
+    }
     if (record.currentness == Currentness::Retired) {
       return refuse(ErrorCode::Conflict, "cluster is retired and cannot receive evidence",
                     &authority);
@@ -906,7 +1233,7 @@ class FederationObservatory::Impl {
       return refuse(ErrorCode::InvalidArgument,
                     "capacity publication requires a capacity generation", &authority);
     }
-    if (pools.size() > bounds::kMaxPoolsPerCluster) {
+    if (pools.size() > bounds.max_pools_per_cluster) {
       stats.bounds_rejections += 1;
       return refuse(ErrorCode::BoundExceeded, "capacity publication carries too many pools",
                     &authority);
@@ -944,6 +1271,10 @@ class FederationObservatory::Impl {
                       "accelerator pool " + pool.pool_id.value() + " names no accelerator class",
                       &authority);
       }
+      if (pool.kind == ResourceKind::Custom && pool.custom_name.empty()) {
+        return refuse(ErrorCode::InvalidArgument,
+                      "custom pool " + pool.pool_id.value() + " has no resource name", &authority);
+      }
       if (!pool.accelerator_class.empty() &&
           accelerator_classes.find(pool.accelerator_class) == accelerator_classes.end()) {
         return refuse(ErrorCode::NotFound,
@@ -958,6 +1289,15 @@ class FederationObservatory::Impl {
                     &authority);
     }
 
+    // The publication states precision, class and generation for all of its pools. They are
+    // filled in before the comparison below, or the same publication would not match itself.
+    for (CapacityPool& pool : pools) {
+      pool.precision = ctx.precision;
+      pool.evidence_class = ctx.evidence_class;
+      if (pool.generation.is_unset()) {
+        pool.generation = capacity_generation;
+      }
+    }
     // Compare the incoming ledger totals against the stored ones for duplicate detection.
     std::uint64_t incoming_nominal = 0;
     for (const CapacityPool& pool : pools) {
@@ -1003,14 +1343,22 @@ class FederationObservatory::Impl {
                     &authority);
     }
 
+    if (check.duplicate_sequence) {
+      return refuse(ErrorCode::Conflict,
+                    "sequence " + ctx.sequence.to_string() +
+                        " was already accepted with different content",
+                    &authority);
+    }
+    const std::size_t other_records = capacity_records - record.capacity_pools.size();
+    if (pools.size() > bounds.max_capacity_records ||
+        other_records > bounds.max_capacity_records - pools.size()) {
+      stats.bounds_rejections += 1;
+      return refuse(ErrorCode::BoundExceeded, "the capacity record bound is exhausted",
+                    &authority);
+    }
     std::vector<CapacityPool> accepted = std::move(pools);
     for (CapacityPool& pool : accepted) {
-      pool.precision = ctx.precision;
-      pool.evidence_class = ctx.evidence_class;
       pool.evidence.set_limit(bounds.max_evidence_per_finding);
-      if (pool.generation.is_unset()) {
-        pool.generation = capacity_generation;
-      }
       const Status note = pool.evidence.add(ctx.provenance, ctx.evidence_class,
                                             ctx.publisher.value(), ctx.precision,
                                             "capacity published under generation " +
@@ -1018,9 +1366,16 @@ class FederationObservatory::Impl {
       (void)note;
     }
     std::sort(accepted.begin(), accepted.end());
-    if (cluster_generation.is_set() && cluster_generation.newer_than(record.generation)) {
+    const bool new_incarnation =
+        cluster_generation.is_set() && cluster_generation.newer_than(record.generation);
+    if (new_incarnation || record.currentness != Currentness::Current) {
+      clear_dynamic_evidence(record);
+    }
+    if (new_incarnation) {
       record.generation = cluster_generation;
     }
+    capacity_records -= record.capacity_pools.size();
+    capacity_records += accepted.size();
     record.capacity_pools = std::move(accepted);
     record.capacity_generation = capacity_generation;
     record.evidence_generation = ctx.evidence_generation;
@@ -1095,47 +1450,79 @@ class FederationObservatory::Impl {
       }
     }
 
-    if (placements.size() >= bounds.max_placement_history) {
-      stats.bounds_rejections += 1;
-      return refuse(ErrorCode::BoundExceeded, "placement history bound is exhausted", &authority);
-    }
-
+    record.stamp = stamp_for(ctx);
     // A placement for a workload whose latest placement is newer is retained as history
     // but is not allowed to become the current placement.
-    bool supersedes_latest = false;
+    bool superseded_by_newer = false;
     const auto latest = latest_placement.find(record.workload);
-    if (latest != latest_placement.end()) {
-      const auto stored = placements.find(latest->second);
-      if (stored != placements.end()) {
-        const bool stored_is_newer =
-            stored->second.stamp.observed_at > record.stamp.observed_at ||
-            (stored->second.stamp.observed_at == record.stamp.observed_at &&
-             stored->second.generation.newer_than(record.generation));
-        supersedes_latest = stored_is_newer;
+    auto previous = placements.end();
+    if (latest != latest_placement.end() && latest->second != record.id) {
+      previous = placements.find(latest->second);
+      superseded_by_newer =
+          previous != placements.end() &&
+          (previous->second.stamp.observed_at > record.stamp.observed_at ||
+           (previous->second.stamp.observed_at == record.stamp.observed_at &&
+            previous->second.generation.newer_than(record.generation)));
+    }
+    if (superseded_by_newer && !config.retain_history) {
+      return finish(ctx, authority, IngestDisposition::Superseded,
+                    "a newer placement is current and this observatory retains no history");
+    }
+    const bool replaces_previous = !config.retain_history && previous != placements.end();
+    if (existing == placements.end() && !replaces_previous) {
+      if (placements.size() >= bounds.max_placement_history) {
+        stats.bounds_rejections += 1;
+        return refuse(ErrorCode::BoundExceeded, "placement history bound is exhausted", &authority);
+      }
+      if (history_of(record.federation) >= bounds.max_history_per_federation) {
+        stats.bounds_rejections += 1;
+        return refuse(ErrorCode::BoundExceeded, "per-federation history bound is exhausted",
+                      &authority);
       }
     }
-
-    record.stamp = stamp_for(ctx);
-    record.currentness = supersedes_latest ? Currentness::Stale : Currentness::Current;
+    record.currentness = superseded_by_newer ? Currentness::Stale : Currentness::Current;
     const Status note = record.evidence.add(
         ctx.provenance, ctx.evidence_class, ctx.publisher.value(), ctx.precision,
-        supersedes_latest
+        superseded_by_newer
             ? "placement retained as history; a newer placement already exists for this workload"
             : "placement accepted as the current placement for this workload generation");
     (void)note;
+    const Status storable = check_storable(record);
+    if (!storable.ok()) {
+      return refuse(storable.code(),
+                    "the placement cannot be stored: " + storable.error().message(), &authority);
+    }
+
     const PlacementId id = record.id;
     const WorkloadId placement_workload = record.workload;
+    if (existing != placements.end()) {
+      drop_history(existing->second.federation);
+      const auto pointer = latest_placement.find(existing->second.workload);
+      if (existing->second.workload != placement_workload && pointer != latest_placement.end() &&
+          pointer->second == id) {
+        latest_placement.erase(pointer);
+      }
+    }
+    if (!superseded_by_newer && previous != placements.end()) {
+      // One placement per workload is current.
+      if (previous->second.currentness == Currentness::Current) {
+        previous->second.currentness = Currentness::Stale;
+      }
+      if (replaces_previous) {
+        drop_history(previous->second.federation);
+        placements.erase(previous);
+      }
+    }
+    history_records[record.federation] += 1;
     placements[id] = std::move(record);
-    if (!supersedes_latest) {
+    if (!superseded_by_newer) {
       latest_placement[placement_workload] = id;
-    } else {
-      latest_placement.emplace(placement_workload, id);
     }
     stats.placements_recorded += 1;
     snapshot_generation_ = snapshot_generation_.next();
     return finish(ctx, authority,
-                  supersedes_latest ? IngestDisposition::Superseded : IngestDisposition::Applied,
-                  supersedes_latest
+                  superseded_by_newer ? IngestDisposition::Superseded : IngestDisposition::Applied,
+                  superseded_by_newer
                       ? "placement stored as history; the newer placement remains current"
                       : std::string());
   }
@@ -1197,28 +1584,72 @@ class FederationObservatory::Impl {
       }
     }
 
-    if (migrations.size() >= bounds.max_migration_history) {
-      stats.bounds_rejections += 1;
-      return refuse(ErrorCode::BoundExceeded, "migration history bound is exhausted", &authority);
+    if (!record.supersedes.empty()) {
+      const auto target = migrations.find(record.supersedes);
+      if (target != migrations.end() && target->second.workload != record.workload) {
+        return refuse(ErrorCode::InvalidArgument,
+                      "migration supersedes a migration of another workload", &authority);
+      }
+    }
+    // A migration that was superseded stays superseded, whenever its record arrives.
+    const bool superseded = superseded_migrations.count(record.id) != 0;
+    const auto latest = latest_migration.find(record.workload);
+    auto previous = migrations.end();
+    if (!superseded && latest != latest_migration.end() && latest->second != record.id) {
+      previous = migrations.find(latest->second);
+    }
+    if (superseded && !config.retain_history) {
+      return finish(ctx, authority, IngestDisposition::Superseded,
+                    "this migration was superseded and this observatory retains no history");
+    }
+    const bool replaces_previous = !config.retain_history && previous != migrations.end();
+    if (existing == migrations.end() && !replaces_previous) {
+      if (migrations.size() >= bounds.max_migration_history) {
+        stats.bounds_rejections += 1;
+        return refuse(ErrorCode::BoundExceeded, "migration history bound is exhausted", &authority);
+      }
+      if (history_of(record.federation) >= bounds.max_history_per_federation) {
+        stats.bounds_rejections += 1;
+        return refuse(ErrorCode::BoundExceeded, "per-federation history bound is exhausted",
+                      &authority);
+      }
+    }
+    record.stamp = stamp_for(ctx);
+    record.currentness = superseded ? Currentness::Stale : Currentness::Current;
+    const Status storable = check_storable(record);
+    if (!storable.ok()) {
+      return refuse(storable.code(),
+                    "the migration cannot be stored: " + storable.error().message(), &authority);
     }
 
-    record.stamp = stamp_for(ctx);
-    record.currentness = Currentness::Current;
     const MigrationId id = record.id;
     const WorkloadId workload = record.workload;
     const MigrationId supersedes = record.supersedes;
+    if (existing != migrations.end()) {
+      drop_history(existing->second.federation);
+    }
+    if (replaces_previous) {
+      drop_history(previous->second.federation);
+      migrations.erase(previous);
+    }
+    history_records[record.federation] += 1;
     migrations[id] = std::move(record);
     if (!supersedes.empty()) {
-      const auto previous = migrations.find(supersedes);
-      if (previous != migrations.end() && previous->second.currentness == Currentness::Current) {
-        previous->second.currentness = Currentness::Stale;
+      const auto target = migrations.find(supersedes);
+      if (target != migrations.end() && target->second.currentness == Currentness::Current) {
+        target->second.currentness = Currentness::Stale;
       }
-      superseded_migrations[workload] = supersedes;
+      superseded_migrations.insert(supersedes);
     }
-    latest_migration[workload] = id;
+    if (!superseded) {
+      latest_migration[workload] = id;
+    }
     stats.migrations_recorded += 1;
     snapshot_generation_ = snapshot_generation_.next();
-    return finish(ctx, authority, IngestDisposition::Applied);
+    return finish(ctx, authority,
+                  superseded ? IngestDisposition::Superseded : IngestDisposition::Applied,
+                  superseded ? "migration stored as history; it was superseded before it arrived"
+                             : std::string());
   }
 
   Result<IngestResult> publish_migration_stage(const PublicationContext& ctx,
@@ -1236,6 +1667,20 @@ class FederationObservatory::Impl {
       return refuse(ErrorCode::NotFound, "migration is not registered", &authority);
     }
     MigrationRecord& record = it->second;
+    if (record.federation != ctx.federation) {
+      return refuse(ErrorCode::InvalidArgument,
+                    "migration belongs to a different federation than the publication context",
+                    &authority);
+    }
+    const FederationRecord* federation = nullptr;
+    const Status federation_status = check_federation(ctx, federation);
+    if (!federation_status.ok()) {
+      return refuse(federation_status.code(), federation_status.error().message(), &authority);
+    }
+    if (detail.size() > kMaxStringFieldBytes) {
+      stats.bounds_rejections += 1;
+      return refuse(ErrorCode::BoundExceeded, "migration stage detail is too long", &authority);
+    }
     if (!generation.is_set()) {
       return refuse(ErrorCode::InvalidArgument, "migration stage event requires a generation",
                     &authority);
@@ -1260,20 +1705,23 @@ class FederationObservatory::Impl {
     // Once a migration has been superseded, its generation is historical: further events
     // for it are refused rather than applied to a record that no longer describes the
     // workload's current move.
-    const auto superseding = superseded_migrations.find(record.workload);
-    if (superseding != superseded_migrations.end() && superseding->second == migration) {
+    if (superseded_migrations.count(migration) != 0) {
       return refuse(ErrorCode::StaleGeneration,
                     "this migration was superseded and no longer accepts stage events",
                     &authority);
     }
-    if (const MigrationStageEvent* last = record.last_event()) {
-      if (ctx.sequence <= last->sequence) {
-        stats.sequence_regressions_rejected += 1;
-        return refuse(ErrorCode::SequenceRegression,
-                      "stage event sequence " + ctx.sequence.to_string() +
-                          " does not follow the last recorded sequence " + last->sequence.to_string(),
-                      &authority);
+    const MigrationStageEvent* last = record.last_event();
+    if (check.duplicate_sequence) {
+      if (last != nullptr && record.stamp.publisher == ctx.publisher &&
+          record.stamp.publisher_boot == ctx.boot && record.stamp.sequence == ctx.sequence &&
+          last->generation == generation && last->stage == stage && last->detail == detail) {
+        return finish(ctx, authority, IngestDisposition::Duplicate,
+                      "identical stage event re-publication was suppressed");
       }
+      return refuse(ErrorCode::Conflict,
+                    "sequence " + ctx.sequence.to_string() +
+                        " was already accepted with different content",
+                    &authority);
     }
     if (!is_acceptable_migration_event(record.stage, stage)) {
       return refuse(ErrorCode::InvalidTransition,
@@ -1296,7 +1744,18 @@ class FederationObservatory::Impl {
     MigrationStageEvent event;
     event.generation = generation;
     event.stage = stage;
+    // A sequence orders one publisher's own stream, which the authority check has verified.
+    // The process that takes over from a dead publisher counts from one again, so its first
+    // event takes the position after the last one recorded here.
     event.sequence = ctx.sequence;
+    if (last != nullptr && event.sequence <= last->sequence) {
+      event.sequence = last->sequence.next();
+      if (event.sequence == last->sequence) {
+        stats.sequence_regressions_rejected += 1;
+        return refuse(ErrorCode::SequenceRegression,
+                      "the recorded stage events have used up the sequence range", &authority);
+      }
+    }
     event.observed_at = ctx.observed_at != 0 ? ctx.observed_at : now_unix_nanos();
     event.precision = ctx.precision;
     event.evidence_class = ctx.evidence_class;
@@ -1313,7 +1772,11 @@ class FederationObservatory::Impl {
       case MigrationStage::RolledBack: record.outcome = MigrationOutcome::RolledBack; break;
       case MigrationStage::Failed: record.outcome = MigrationOutcome::Failed; break;
       case MigrationStage::OutcomeUnknown: record.outcome = MigrationOutcome::Unknown; break;
-      case MigrationStage::RevalidationRequired: record.revalidation_pending = true; break;
+      case MigrationStage::RevalidationRequired:
+        // Reached from OUTCOME_UNKNOWN as well, whose outcome does not belong to this stage.
+        record.outcome = MigrationOutcome::InProgress;
+        record.revalidation_pending = true;
+        break;
       default: record.outcome = MigrationOutcome::InProgress; break;
     }
     record.stamp = stamp_for(ctx);
@@ -1343,31 +1806,54 @@ class FederationObservatory::Impl {
       return refuse(ErrorCode::NotFound,
                     "portability record references an unregistered destination cluster", &authority);
     }
+    if (record.federation.empty()) {
+      record.federation = ctx.federation;
+    }
+    if (record.federation != ctx.federation) {
+      return refuse(ErrorCode::InvalidArgument,
+                    "portability record names a different federation than the publication context",
+                    &authority);
+    }
+    const FederationRecord* federation = nullptr;
+    const Status federation_status = check_federation(ctx, federation);
+    if (!federation_status.ok()) {
+      return refuse(federation_status.code(), federation_status.error().message(), &authority);
+    }
+    record.stamp = stamp_for(ctx);
+    record.currentness = Currentness::Current;
     const PortabilityKey key{record.workload, record.destination};
     const auto existing = portability.find(key);
     if (existing != portability.end()) {
-      const std::string incoming_digest = record.digest();
-      const std::string stored_digest = existing->second.digest();
-      if (incoming_digest == stored_digest) {
+      if (published_digest(existing->second) == published_digest(record)) {
         return finish(ctx, authority, IngestDisposition::Duplicate,
                       "identical portability assessment was suppressed");
       }
-      if (existing->second.stamp.observed_at > record.stamp.observed_at ||
-          (existing->second.stamp.observed_at == record.stamp.observed_at &&
-           existing->second.stamp.sequence > ctx.sequence)) {
+      if (check.duplicate_sequence) {
+        return refuse(ErrorCode::Conflict,
+                      "sequence " + ctx.sequence.to_string() +
+                          " was already accepted with different content",
+                      &authority);
+      }
+      if (existing->second.stamp.observed_at > record.stamp.observed_at) {
         return finish(ctx, authority, IngestDisposition::Superseded,
                       "a newer portability assessment is already stored for this pair");
       }
+    } else if (check.duplicate_sequence) {
+      return refuse(ErrorCode::Conflict,
+                    "sequence " + ctx.sequence.to_string() +
+                        " was already accepted with different content",
+                    &authority);
     }
     if (portability.size() >= bounds.max_portability_records && existing == portability.end()) {
       stats.bounds_rejections += 1;
       return refuse(ErrorCode::BoundExceeded, "portability record bound is exhausted", &authority);
     }
 
-    record.stamp = stamp_for(ctx);
-    record.currentness = Currentness::Current;
-    if (record.federation.empty()) {
-      record.federation = ctx.federation;
+    const Status storable = check_storable(record);
+    if (!storable.ok()) {
+      return refuse(storable.code(),
+                    "the portability record cannot be stored: " + storable.error().message(),
+                    &authority);
     }
     portability[key] = std::move(record);
     snapshot_generation_ = snapshot_generation_.next();
@@ -1381,7 +1867,7 @@ class FederationObservatory::Impl {
   [[nodiscard]] SnapshotHandle build_snapshot(const FederationId& restrict_to) const {
     std::shared_lock<std::shared_mutex> lock(mutex);
     auto snapshot = std::make_shared<FederationSnapshot>();
-    stats.snapshots_created += 1;
+    snapshots_created.fetch_add(1, std::memory_order_relaxed);
     snapshot->coordinator_epoch = coordinator_epoch_;
     snapshot->snapshot_generation = snapshot_generation_;
     snapshot->created_at = now_unix_nanos();
@@ -1638,6 +2124,12 @@ class FederationObservatory::Impl {
       return valid.error();
     }
 
+    if (state.written_by_epoch.is_set() &&
+        state.written_by_epoch.next() == state.written_by_epoch) {
+      return fail(ErrorCode::CorruptState,
+                  "durable state carries the last coordinator epoch; it cannot be advanced");
+    }
+
     // Build the whole replacement model first. Nothing is swapped in until every record
     // has been accepted, so a rejected load cannot leave the runtime half-updated.
     std::map<FederationId, FederationRecord> new_federations;
@@ -1655,7 +2147,7 @@ class FederationObservatory::Impl {
     std::map<WorkloadId, PlacementId> new_latest_placement;
     std::map<MigrationId, MigrationRecord> new_migrations;
     std::map<WorkloadId, MigrationId> new_latest_migration;
-    std::map<WorkloadId, MigrationId> new_superseded;
+    std::set<MigrationId> new_superseded;
     std::map<PortabilityKey, PortabilityAssessment> new_portability;
     std::map<PublisherKey, PublisherAuthority> new_publishers;
 
@@ -1740,10 +2232,11 @@ class FederationObservatory::Impl {
       const MigrationId id = copy.id;
       const WorkloadId workload = copy.workload;
       if (!copy.supersedes.empty()) {
-        new_superseded[workload] = copy.supersedes;
+        new_superseded.insert(copy.supersedes);
       }
       auto it = new_latest_migration.find(workload);
-      if (it == new_latest_migration.end()) {
+      if (it == new_latest_migration.end() ||
+          new_migrations[it->second].stamp.observed_at <= copy.stamp.observed_at) {
         new_latest_migration[workload] = id;
       }
       new_migrations.emplace(id, std::move(copy));
@@ -1766,6 +2259,23 @@ class FederationObservatory::Impl {
       new_publishers.emplace(PublisherKey{watermark.publisher, watermark.boot}, std::move(authority));
     }
 
+    // A fence recorded since the file was written is permanent and survives the load.
+    for (const auto& entry : publishers) {
+      if (!entry.second.fenced) {
+        continue;
+      }
+      const auto loaded = new_publishers.find(entry.first);
+      if (loaded != new_publishers.end()) {
+        loaded->second.fenced = true;
+        loaded->second.fenced_reason = entry.second.fenced_reason;
+      } else if (new_publishers.size() < bounds.max_publishers) {
+        new_publishers.emplace(entry.first, entry.second);
+      } else {
+        return fail(ErrorCode::BoundExceeded,
+                    "the fences of this observatory do not fit into the loaded publisher set");
+      }
+    }
+
     federations = std::move(new_federations);
     sites = std::move(new_sites);
     clusters = std::move(new_clusters);
@@ -1785,12 +2295,35 @@ class FederationObservatory::Impl {
     portability = std::move(new_portability);
     publishers = std::move(new_publishers);
     aggregate_findings = state.aggregate_findings;
-    save_sequence = state.save_sequence;
+    save_sequence = std::max(save_sequence, state.save_sequence);
+
+    capability_entries = 0;
+    capacity_records = 0;
+    history_records.clear();
+    const auto count = [this](const auto& records) {
+      for (const auto& entry : records) {
+        capability_entries += entry.second.capabilities.size();
+      }
+    };
+    count(clusters);
+    count(accelerator_classes);
+    count(runtimes);
+    count(backends);
+    count(policies);
+    count(artifacts);
+    for (const auto& entry : placements) {
+      history_records[entry.second.federation] += 1;
+    }
+    for (const auto& entry : migrations) {
+      history_records[entry.second.federation] += 1;
+    }
 
     // Advance the coordinator epoch exactly once per restore. Every frame stamped with
-    // the previous epoch is now permanently refused.
-    coordinator_epoch_ = state.written_by_epoch.is_set() ? state.written_by_epoch.next()
-                                                         : CoordinatorEpoch{1};
+    // the previous epoch is now permanently refused. An epoch this observatory has already
+    // reached is never handed out again, however old the file is.
+    if (state.written_by_epoch.is_set()) {
+      coordinator_epoch_ = std::max(coordinator_epoch_, state.written_by_epoch).next();
+    }
     snapshot_generation_ = snapshot_generation_.next();
     stats.state_loads += 1;
     return Status::success();
@@ -1800,8 +2333,7 @@ class FederationObservatory::Impl {
     std::unique_lock<std::shared_mutex> lock(mutex);
     for (auto& entry : clusters) {
       ClusterRecord& cluster = entry.second;
-      cluster.capacity_pools.clear();
-      cluster.readiness = Readiness::Unknown;
+      clear_dynamic_evidence(cluster);
       if (cluster.currentness != Currentness::Retired) {
         cluster.currentness = Currentness::RevalidationRequired;
       }
@@ -1956,6 +2488,47 @@ void collect_assessment_inputs(const FederationSnapshot& snapshot, const Cluster
                                CapabilitySet& effective, PolicyRecord& policy_storage,
                                bool& policy_present);
 
+/// A record that is missing from a truncated snapshot may well be registered.
+Error not_in_snapshot(const FederationSnapshot& snapshot, std::string message, std::string detail) {
+  if (snapshot.truncated) {
+    return Error(ErrorCode::BoundExceeded,
+                 "the snapshot was truncated at the configured byte bound and does not contain "
+                 "this record",
+                 std::move(detail));
+  }
+  return Error(ErrorCode::NotFound, std::move(message), std::move(detail));
+}
+
+/// The accelerator class a workload would use on a cluster: its first acceptable class
+/// that the cluster has. Without one the cluster's own class is assessed, so that a verdict
+/// is always about the hardware that is there and never about the hardware asked for.
+const AcceleratorClassRecord* target_accelerator_class(const FederationSnapshot& snapshot,
+                                                       const ClusterRecord& cluster,
+                                                       const WorkloadRecord* workload) {
+  std::vector<AcceleratorClassId> present = cluster.accelerator_classes;
+  for (const CapacityPool& pool : cluster.capacity_pools) {
+    if (!pool.accelerator_class.empty() &&
+        std::find(present.begin(), present.end(), pool.accelerator_class) == present.end()) {
+      present.push_back(pool.accelerator_class);
+    }
+  }
+  if (workload != nullptr) {
+    for (const AcceleratorClassId& id : workload->acceptable_accelerator_classes) {
+      if (std::find(present.begin(), present.end(), id) != present.end()) {
+        if (const AcceleratorClassRecord* record = snapshot.find_accelerator_class(id)) {
+          return record;
+        }
+      }
+    }
+  }
+  for (const AcceleratorClassId& id : present) {
+    if (const AcceleratorClassRecord* record = snapshot.find_accelerator_class(id)) {
+      return record;
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 Result<PlacementExplanation> FederationObservatory::explain_placement(
@@ -1965,7 +2538,7 @@ Result<PlacementExplanation> FederationObservatory::explain_placement(
   const SnapshotHandle handle = impl_->build_snapshot(FederationId{});
   const PlacementRecord* record = handle->find_placement(placement);
   if (record == nullptr) {
-    return Error(ErrorCode::NotFound, "placement is not registered", placement.value());
+    return not_in_snapshot(*handle, "placement is not registered", placement.value());
   }
   PlacementExplanationInputs inputs;
   inputs.placement = record;
@@ -2008,7 +2581,7 @@ Result<PlacementExplanation> FederationObservatory::explain_latest_placement(
     }
   }
   if (latest == nullptr) {
-    return Error(ErrorCode::NotFound, "no current placement is registered for this workload",
+    return not_in_snapshot(*handle, "no current placement is registered for this workload",
                  workload.value());
   }
   return explain_placement(latest->id);
@@ -2019,7 +2592,7 @@ Result<RejectionExplanation> FederationObservatory::explain_rejection(
   const SnapshotHandle handle = impl_->build_snapshot(FederationId{});
   const PlacementRecord* record = handle->find_placement(placement);
   if (record == nullptr) {
-    return Error(ErrorCode::NotFound, "placement is not registered", placement.value());
+    return not_in_snapshot(*handle, "placement is not registered", placement.value());
   }
   return build_rejection_explanation(*record, candidate);
 }
@@ -2062,18 +2635,8 @@ void collect_assessment_inputs(const FederationSnapshot& snapshot, const Cluster
       }
     }
   }
-  const AcceleratorClassRecord* accelerator_class = nullptr;
-  if (workload != nullptr && !workload->acceptable_accelerator_classes.empty()) {
-    accelerator_class = snapshot.find_accelerator_class(workload->acceptable_accelerator_classes.front());
-  }
-  if (accelerator_class == nullptr) {
-    for (const AcceleratorClassId& id : cluster->accelerator_classes) {
-      accelerator_class = snapshot.find_accelerator_class(id);
-      if (accelerator_class != nullptr) {
-        break;
-      }
-    }
-  }
+  const AcceleratorClassRecord* accelerator_class =
+      target_accelerator_class(snapshot, *cluster, workload);
   inputs.accelerator_class = accelerator_class;
   if (!cluster->runtimes.empty()) {
     inputs.cluster_runtime = snapshot.find_runtime(cluster->runtimes.front());
@@ -2105,10 +2668,10 @@ Result<CompatibilityAssessment> FederationObservatory::compatibility(const Clust
                                                                      const WorkloadId& workload) const {
   const SnapshotHandle handle = impl_->build_snapshot(FederationId{});
   if (handle->find_cluster(cluster) == nullptr) {
-    return Error(ErrorCode::NotFound, "cluster is not registered", cluster.value());
+    return not_in_snapshot(*handle, "cluster is not registered", cluster.value());
   }
   if (handle->find_workload(workload) == nullptr) {
-    return Error(ErrorCode::NotFound, "workload is not registered", workload.value());
+    return not_in_snapshot(*handle, "workload is not registered", workload.value());
   }
   CompatibilityInputs inputs;
   CapabilitySet effective;
@@ -2123,6 +2686,7 @@ namespace {
 
 PortabilityInputs portability_inputs_for(const FederationSnapshot& snapshot,
                                          const WorkloadId& workload_id,
+                                         const ClusterId& source_id,
                                          const ClusterId& destination_id,
                                          PolicyRecord& policy_storage, bool& policy_present,
                                          CapabilitySet& effective,
@@ -2145,8 +2709,8 @@ PortabilityInputs portability_inputs_for(const FederationSnapshot& snapshot,
     }
   }
 
-  // Source: the cluster that currently hosts the workload, taken from the latest
-  // current placement when one exists.
+  // Source: the cluster the caller names, or else the cluster that currently hosts the
+  // workload, taken from the latest current placement when one exists.
   const PlacementRecord* latest = nullptr;
   for (const PlacementRecord& placement : snapshot.placements) {
     if (placement.workload != workload_id || placement.currentness != Currentness::Current) {
@@ -2156,8 +2720,9 @@ PortabilityInputs portability_inputs_for(const FederationSnapshot& snapshot,
       latest = &placement;
     }
   }
-  if (latest != nullptr) {
-    if (const ClusterRecord* cluster = snapshot.find_cluster(latest->selected)) {
+  if (!source_id.empty() || latest != nullptr) {
+    if (const ClusterRecord* cluster =
+            snapshot.find_cluster(source_id.empty() ? latest->selected : source_id)) {
       source_storage = *cluster;
       source_present = true;
       inputs.source_cluster = &source_storage;
@@ -2169,12 +2734,7 @@ PortabilityInputs portability_inputs_for(const FederationSnapshot& snapshot,
           inputs.source_runtime = &runtime_storage;
         }
       }
-      for (const AcceleratorClassId& id : cluster->accelerator_classes) {
-        if (const AcceleratorClassRecord* accelerator_class = snapshot.find_accelerator_class(id)) {
-          inputs.source_accelerator_class = accelerator_class;
-          break;
-        }
-      }
+      inputs.source_accelerator_class = target_accelerator_class(snapshot, *cluster, workload);
     }
   }
 
@@ -2184,19 +2744,8 @@ PortabilityInputs portability_inputs_for(const FederationSnapshot& snapshot,
     if (!destination->runtimes.empty()) {
       inputs.destination_runtime = snapshot.find_runtime(destination->runtimes.front());
     }
-    const AcceleratorClassRecord* accelerator_class = nullptr;
-    if (workload != nullptr && !workload->acceptable_accelerator_classes.empty()) {
-      accelerator_class =
-          snapshot.find_accelerator_class(workload->acceptable_accelerator_classes.front());
-    }
-    if (accelerator_class == nullptr) {
-      for (const AcceleratorClassId& id : destination->accelerator_classes) {
-        accelerator_class = snapshot.find_accelerator_class(id);
-        if (accelerator_class != nullptr) {
-          break;
-        }
-      }
-    }
+    const AcceleratorClassRecord* accelerator_class =
+        target_accelerator_class(snapshot, *destination, workload);
     if (accelerator_class != nullptr) {
       class_storage = *accelerator_class;
       class_present = true;
@@ -2232,25 +2781,30 @@ Result<PortabilityAssessment> FederationObservatory::portability(const WorkloadI
   const SnapshotHandle handle = impl_->build_snapshot(FederationId{});
   const WorkloadRecord* record = handle->find_workload(workload);
   if (record == nullptr) {
-    return Error(ErrorCode::NotFound, "workload is not registered", workload.value());
+    return not_in_snapshot(*handle, "workload is not registered", workload.value());
   }
   for (const PortabilityAssessment& assessment : handle->portability) {
     if (assessment.workload == workload && assessment.destination == destination) {
       return assessment;
     }
   }
-  return Error(ErrorCode::NotFound, "no portability assessment has been published for this pair",
+  return not_in_snapshot(*handle, "no portability assessment has been published for this pair",
                workload.value() + " -> " + destination.value());
 }
 
-Result<PortabilityAssessment> FederationObservatory::evaluate_portability(
-    const WorkloadId& workload, const ClusterId& destination) const {
-  const SnapshotHandle handle = impl_->build_snapshot(FederationId{});
+namespace {
+
+/// Evaluate portability on one snapshot. An empty source means the cluster that hosts the
+/// workload now.
+Result<PortabilityAssessment> evaluate_on_snapshot(const SnapshotHandle& handle,
+                                                   const WorkloadId& workload,
+                                                   const ClusterId& source,
+                                                   const ClusterId& destination) {
   if (handle->find_workload(workload) == nullptr) {
-    return Error(ErrorCode::NotFound, "workload is not registered", workload.value());
+    return not_in_snapshot(*handle, "workload is not registered", workload.value());
   }
   if (handle->find_cluster(destination) == nullptr) {
-    return Error(ErrorCode::NotFound, "destination cluster is not registered", destination.value());
+    return not_in_snapshot(*handle, "destination cluster is not registered", destination.value());
   }
   PolicyRecord policy_storage;
   bool policy_present = false;
@@ -2261,18 +2815,26 @@ Result<PortabilityAssessment> FederationObservatory::evaluate_portability(
   bool source_present = false;
   RuntimeRecord runtime_storage;
   bool runtime_present = false;
-  const PortabilityInputs inputs =
-      portability_inputs_for(*handle, workload, destination, policy_storage, policy_present,
-                             effective, class_storage, class_present, source_storage, source_present,
-                             runtime_storage, runtime_present);
+  const PortabilityInputs inputs = portability_inputs_for(
+      *handle, workload, source, destination, policy_storage, policy_present, effective,
+      class_storage, class_present, source_storage, source_present, runtime_storage,
+      runtime_present);
   return assess_portability(inputs);
+}
+
+}  // namespace
+
+Result<PortabilityAssessment> FederationObservatory::evaluate_portability(
+    const WorkloadId& workload, const ClusterId& destination) const {
+  return evaluate_on_snapshot(impl_->build_snapshot(FederationId{}), workload, ClusterId{},
+                              destination);
 }
 
 Result<MigrationAnalysis> FederationObservatory::migration_analysis(const MigrationId& migration) const {
   const SnapshotHandle handle = impl_->build_snapshot(FederationId{});
   const MigrationRecord* record = handle->find_migration(migration);
   if (record == nullptr) {
-    return Error(ErrorCode::NotFound, "migration is not registered", migration.value());
+    return not_in_snapshot(*handle, "migration is not registered", migration.value());
   }
   MigrationAnalysisInputs inputs;
   inputs.migration = record;
@@ -2287,7 +2849,7 @@ Result<MigrationAnalysis> FederationObservatory::migration_analysis(const Migrat
   PortabilityAssessment computed_storage;
   if (inputs.portability == nullptr) {
     const Result<PortabilityAssessment> computed =
-        evaluate_portability(record->workload, record->destination);
+        evaluate_on_snapshot(handle, record->workload, record->source, record->destination);
     if (computed.ok()) {
       computed_storage = computed.value();
       inputs.portability = &computed_storage;
@@ -2317,7 +2879,7 @@ Result<FederationRecord> FederationObservatory::federation(const FederationId& i
   const SnapshotHandle handle = impl_->build_snapshot(FederationId{});
   const FederationRecord* record = handle->find_federation(id);
   if (record == nullptr) {
-    return Error(ErrorCode::NotFound, "federation is not registered", id.value());
+    return not_in_snapshot(*handle, "federation is not registered", id.value());
   }
   return *record;
 }
@@ -2365,7 +2927,9 @@ SnapshotGeneration FederationObservatory::snapshot_generation() const noexcept {
 
 ObservatoryStats FederationObservatory::stats() const {
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  return impl_->stats;
+  ObservatoryStats copy = impl_->stats;
+  copy.snapshots_created = impl_->snapshots_created.load(std::memory_order_relaxed);
+  return copy;
 }
 
 Status FederationObservatory::invalidate_dynamic_evidence(std::string reason) {

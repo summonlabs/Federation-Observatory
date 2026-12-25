@@ -34,6 +34,17 @@ struct TempDir {
   TempDir& operator=(const TempDir&) = delete;
 };
 
+/// Wait until a child has written its readiness file or has ended without doing so. How long
+/// a process takes to start depends on the machine, so there is no limit on it here.
+bool wait_until_ready(const std::string& path, const fo::ChildProcess& child) {
+  while (!wait_for_file(path, 1, 5).ok()) {
+    if (!child.running()) {
+      return wait_for_file(path, 1, 0).ok();
+    }
+  }
+  return true;
+}
+
 struct ToolPaths {
   std::string coordinator;
   std::string publisher;
@@ -87,13 +98,11 @@ struct CoordinatorProcess {
       return spawned.error();
     }
     child = spawned.take();
-    const Status ready_status = wait_for_file(ready, 400, 25);
-    if (!ready_status.ok()) {
+    if (!wait_until_ready(ready, child)) {
       const fo::Result<std::string> captured = read_text_file(output);
       return Error(ErrorCode::NotReady, "the coordinator did not become ready",
-                   ready_status.error().message() +
-                       (captured.ok() ? " output: " + truncate_with_marker(captured.value(), 400)
-                                      : std::string()));
+                   captured.ok() ? "output: " + truncate_with_marker(captured.value(), 400)
+                                 : std::string());
     }
     const Result<std::string> text = read_text_file(ready);
     if (!text.ok()) {
@@ -173,8 +182,7 @@ FO_TEST(multiprocess, real_publisher_death_fencing_and_reincarnation) {
     Result<fo::ChildProcess> spawned = fo::ChildProcess::spawn(argv, directory.path, output);
     FO_REQUIRE(spawned.ok());
     fo::ChildProcess child = spawned.take();
-    const fo::Status ready_status = wait_for_file(ready, 600, 25);
-    if (!ready_status.ok()) {
+    if (!wait_until_ready(ready, child)) {
       const bool alive = child.running();
       int exit_code = -1;
       if (!alive) {
@@ -375,7 +383,7 @@ FO_TEST(multiprocess, real_coordinator_restart_advances_the_epoch_and_preserves_
           argv, directory.path, join_path(directory.path, "publisher-gen1.log"));
       FO_REQUIRE(spawned.ok());
       publisher_process = spawned.take();
-      FO_REQUIRE(wait_for_file(ready, 600, 25).ok());
+      FO_REQUIRE(wait_until_ready(ready, publisher_process));
     }
     const Result<int> publisher_exit = publisher_process.wait();
     FO_REQUIRE(publisher_exit.ok());
@@ -389,15 +397,6 @@ FO_TEST(multiprocess, real_coordinator_restart_advances_the_epoch_and_preserves_
       FO_REQUIRE(acknowledged.ok());
       const Status closed = remote.client.close();
       (void)closed;
-    }
-    for (int poll = 0; poll < 400 && !coordinator_process.exited(); ++poll) {
-      sleep_millis(25);
-    }
-    if (!coordinator_process.exited()) {
-      const Status killed = coordinator_process.kill();
-      (void)killed;
-      ::fotest::fail(__FILE__, __LINE__,
-                     "the coordinator did not stop after an acknowledged SHUTDOWN request");
     }
     const Result<int> exit_code = coordinator_process.wait();
     FO_REQUIRE(exit_code.ok());

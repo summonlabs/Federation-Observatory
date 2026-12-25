@@ -79,8 +79,6 @@ Result<E> dec_enum(Decoder& in, std::uint8_t max_value, const char* what) {
   return static_cast<E>(value.value());
 }
 
-void enc_text(Encoder& out, const std::string& value) { out.str(value); }
-
 void enc_text_vector(Encoder& out, std::vector<std::string> values) {
   std::sort(values.begin(), values.end());
   values.erase(std::unique(values.begin(), values.end()), values.end());
@@ -233,7 +231,9 @@ Result<EvidenceList> decode_evidence_list(Decoder& in, std::size_t limit) {
   if (count.value() > kMaxEvidencePerFinding) {
     return Error(ErrorCode::BoundExceeded, "encoded evidence list exceeds the permitted size");
   }
-  EvidenceList list(limit);
+  // The writer's list may have been configured larger than this default; what it was
+  // allowed to write must be readable.
+  EvidenceList list(std::max<std::size_t>(limit, count.value()));
   for (std::uint32_t i = 0; i < count.value(); ++i) {
     Result<EvidenceRef> ref = decode_evidence(in);
     if (!ref.ok()) return ref.error();
@@ -269,6 +269,10 @@ void encode_capability_value(Encoder& out, const CapabilityValue& value) {
   if (value.is_boolean()) {
     out.u8(1);
     out.boolean(value.as_boolean(false));
+  } else if (value.is_integral() && value.as_unsigned(0) > static_cast<std::uint64_t>(INT64_MAX)) {
+    // Does not fit the signed form, which every smaller value keeps using.
+    out.u8(6);
+    out.u64(value.as_unsigned(0));
   } else if (value.is_integral()) {
     out.u8(2);
     out.i64(value.as_integer(0));
@@ -316,6 +320,11 @@ Result<CapabilityValue> decode_capability_value(Decoder& in) {
       Result<std::vector<std::string>> values = dec_text_vector(in, kMaxValueSetEntries);
       if (!values.ok()) return values.error();
       return CapabilityValue::text_set(values.take());
+    }
+    case 6: {
+      Result<std::uint64_t> value = in.u64();
+      if (!value.ok()) return value.error();
+      return CapabilityValue::unsigned_integer(value.value());
     }
     default:
       return Error(ErrorCode::ProtocolViolation, "encoded capability value kind is out of range");

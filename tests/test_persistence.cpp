@@ -113,8 +113,7 @@ FO_TEST(persistence, old_epoch_traffic_and_replayed_sequences_are_refused_after_
   stale.sequence = world.publisher().sequence;
   const fo::Result<fo::IngestResult> refused =
       restored.register_site(stale.next(),
-                             fo::SiteRecord{fo::SiteId::unchecked("site-x"),
-                                            fo::SiteGeneration{1}, world.publisher().federation});
+                             fixture::site_record("site-x", world.publisher().federation));
   FO_CHECK(!refused.ok());
   FO_CHECK(refused.error().code() == fo::ErrorCode::StaleEpoch);
 
@@ -127,8 +126,7 @@ FO_TEST(persistence, old_epoch_traffic_and_replayed_sequences_are_refused_after_
   replay.sequence = fo::Sequence{world.publisher().sequence.value()};
   const fo::Result<fo::IngestResult> replayed = restored.register_site(
       replay.repeat(),
-      fo::SiteRecord{fo::SiteId::unchecked("site-y"), fo::SiteGeneration{1},
-                     world.publisher().federation});
+      fixture::site_record("site-y", world.publisher().federation));
   // A replay of an already-accepted sequence is either refused outright or suppressed as a
   // duplicate. What must never happen is that it mutates state.
   const bool suppressed =
@@ -595,4 +593,193 @@ FO_TEST(persistence, overlapping_saves_all_succeed_and_leave_a_loadable_state) {
   FO_CHECK_EQ(failed.load(), 0);
   FO_CHECK(load_durable_state(file.path, fo::default_bounds()).ok());
   FO_CHECK(!std::filesystem::exists(file.path + ".tmp"));
+}
+
+namespace {
+
+/// A valid state with one record of every kind the loader has to cross-check.
+fo::DurableState linked_state(const std::string& path) {
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(2, 1).ok());
+  fo::BackendRecord backend;
+  backend.id = fo::BackendId::unchecked("backend-1");
+  backend.generation = fo::BackendGeneration{1};
+  backend.runtime = world.runtimes().front();
+  FO_REQUIRE(observatory.register_backend(world.publisher().next(), backend).ok());
+  fo::DomainRecord domain;
+  domain.id = fo::DomainId::unchecked("domain-1");
+  domain.kind = fo::DomainKind::Cluster;
+  domain.federation = world.publisher().federation;
+  domain.clusters = {world.clusters().front()};
+  FO_REQUIRE(observatory.register_domain(world.publisher().next(), domain).ok());
+  fo::WorkloadClassRecord workload_class;
+  workload_class.id = fo::WorkloadClassId::unchecked("wc-1");
+  FO_REQUIRE(observatory.register_workload_class(world.publisher().next(), workload_class).ok());
+  fo::WorkloadRecord workload;
+  workload.id = fo::WorkloadId::unchecked("wl-1");
+  workload.generation = fo::WorkloadGeneration{1};
+  workload.workload_class = workload_class.id;
+  FO_REQUIRE(observatory.register_workload(world.publisher().next(), workload).ok());
+  fo::PortabilityAssessment assessment;
+  assessment.workload = workload.id;
+  assessment.workload_generation = fo::WorkloadGeneration{1};
+  assessment.destination = world.clusters().front();
+  FO_REQUIRE(observatory.publish_portability(world.publisher().next(), assessment).ok());
+  FO_REQUIRE(observatory.save_state(path).ok());
+  return FO_UNWRAP(load_durable_state(path, fo::default_bounds()));
+}
+
+}  // namespace
+
+// A state that cannot be opened may still hold everything; only an absent file is absent.
+FO_TEST(persistence, a_state_that_cannot_be_opened_is_not_a_missing_one) {
+  const StateFile file("unreadable");
+  std::error_code error;
+  FO_REQUIRE(std::filesystem::create_directory(file.path, error));
+  const fo::Result<std::vector<std::uint8_t>> read = read_file_bounded(file.path, 1024);
+  std::filesystem::remove(file.path, error);
+  FO_REQUIRE(!read.ok());
+  FO_CHECK(read.code() != fo::ErrorCode::NotFound);
+  FO_CHECK(read_file_bounded(file.path, 1024).code() == fo::ErrorCode::NotFound);
+}
+
+FO_TEST(persistence, a_state_at_the_size_bound_is_refused_before_it_is_written) {
+  const StateFile file("size-bound");
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(2, 1).ok());
+  FO_REQUIRE(observatory.save_state(file.path).ok());
+  const std::size_t size = FO_UNWRAP(read_file_bounded(file.path, 1u << 20)).size();
+  const fo::DurableState state = FO_UNWRAP(load_durable_state(file.path, fo::default_bounds()));
+  fo::Bounds bounds = fo::default_bounds();
+  bounds.max_persistence_bytes = size - 1;
+  FO_CHECK(!save_durable_state(state, file.path, bounds).ok());
+  bounds.max_persistence_bytes = size;
+  FO_REQUIRE(save_durable_state(state, file.path, bounds).ok());
+  FO_CHECK(load_durable_state(file.path, bounds).ok());
+}
+
+FO_TEST(persistence, dangling_and_repeated_records_are_rejected_by_the_loader) {
+  const StateFile file("dangling");
+  const fo::DurableState good = linked_state(file.path);
+  FO_REQUIRE(good.validate(fo::default_bounds()).ok());
+  const auto rejected = [&good](auto change) {
+    fo::DurableState state = good;
+    change(state);
+    return !state.validate(fo::default_bounds()).ok();
+  };
+  FO_CHECK(rejected([](fo::DurableState& s) {
+    s.backends.front().runtime = fo::RuntimeId::unchecked("runtime-gone");
+  }));
+  FO_CHECK(rejected([](fo::DurableState& s) {
+    s.domains.front().clusters = {fo::ClusterId::unchecked("cluster-gone")};
+  }));
+  FO_CHECK(rejected([](fo::DurableState& s) {
+    s.clusters.front().backends = {fo::BackendId::unchecked("backend-gone")};
+  }));
+  FO_CHECK(rejected([](fo::DurableState& s) {
+    s.clusters.front().domain = fo::DomainId::unchecked("domain-gone");
+  }));
+  FO_CHECK(rejected([](fo::DurableState& s) {
+    s.portability.front().destination = fo::ClusterId::unchecked("cluster-gone");
+  }));
+  FO_CHECK(rejected([](fo::DurableState& s) { s.portability.push_back(s.portability.front()); }));
+  FO_CHECK(rejected([](fo::DurableState& s) {
+    s.runtimes.front().generation = fo::RuntimeGeneration{};
+  }));
+  FO_CHECK(rejected([](fo::DurableState& s) {
+    s.publisher_watermarks.front().boot = fo::BootGeneration{};
+  }));
+}
+
+FO_TEST(persistence, a_long_evidence_list_can_be_read_back) {
+  const StateFile file("evidence");
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(1, 1).ok());
+  fo::SiteRecord site;
+  site.id = fo::SiteId::unchecked("site-evidence");
+  site.generation = fo::SiteGeneration{1};
+  site.federation = world.publisher().federation;
+  site.evidence.set_limit(fo::kMaxEvidencePerFinding);
+  for (int i = 0; i < 40; ++i) {
+    FO_REQUIRE(site.evidence
+                   .add(fo::Provenance::ExternalInventory, fo::EvidenceClass::Synthetic,
+                        "source-" + std::to_string(i), fo::Precision::Exact)
+                   .ok());
+  }
+  FO_REQUIRE(observatory.register_site(world.publisher().next(), site).ok());
+  FO_REQUIRE(observatory.save_state(file.path).ok());
+  fo::FederationObservatory restored;
+  FO_REQUIRE(restored.load_state(file.path).ok());
+  FO_CHECK_EQ(restored.snapshot()->find_site(site.id)->evidence.size(), 40u);
+}
+
+FO_TEST(persistence, a_large_unsigned_capability_keeps_its_value) {
+  Encoder encoder;
+  fo::codec::encode_capability_value(encoder, CapabilityValue::unsigned_integer(UINT64_MAX));
+  const std::vector<std::uint8_t> bytes = encoder.take();
+  Decoder decoder(bytes.data(), bytes.size(), 64);
+  const CapabilityValue value = FO_UNWRAP(fo::codec::decode_capability_value(decoder));
+  FO_CHECK_EQ(value.as_unsigned(0), UINT64_MAX);
+}
+
+// The file may be older than the observatory that loads it.
+FO_TEST(persistence, loading_an_old_file_takes_back_no_epoch_and_no_fence) {
+  const StateFile file("old-file");
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(1, 1).ok());
+  FO_REQUIRE(observatory.save_state(file.path).ok());
+  FO_REQUIRE(observatory.load_state(file.path).ok());
+  FO_REQUIRE(observatory.load_state(file.path).ok());
+  FO_CHECK_EQ(observatory.coordinator_epoch().value(), 3u);
+  FO_REQUIRE(observatory.fence_publisher(world.publisher().id, world.publisher().boot, "died").ok());
+  FO_REQUIRE(observatory.load_state(file.path).ok());
+  world.publisher().epoch = observatory.coordinator_epoch();
+  const fo::Result<fo::IngestResult> back =
+      observatory.register_publisher(world.publisher().next());
+  FO_REQUIRE(!back.ok());
+  FO_CHECK(back.error().code() == fo::ErrorCode::FencedPublisher);
+}
+
+// An integer that went through the file must still count as the same content.
+FO_TEST(persistence, a_restored_capability_set_equals_its_republication) {
+  const StateFile file("capability");
+  fo::FederationObservatory original;
+  fixture::World world(original);
+  FO_REQUIRE(world.build(1, 1).ok());
+  FO_REQUIRE(original.save_state(file.path).ok());
+  fo::FederationObservatory restored;
+  FO_REQUIRE(restored.load_state(file.path).ok());
+  world.publisher().epoch = restored.coordinator_epoch();
+  // The same boot identity registers with the new coordinator incarnation.
+  FO_REQUIRE(restored.register_publisher(world.publisher().next()).ok());
+  const fo::Result<fo::IngestResult> again = restored.publish_capability(
+      world.publisher().next(), world.clusters().front(), fo::ClusterGeneration{1},
+      fo::AcceleratorCapabilityGeneration{1}, fixture::family_capabilities(0));
+  FO_REQUIRE(again.ok());
+  FO_CHECK(again.value().disposition == fo::IngestDisposition::Duplicate);
+}
+
+FO_TEST(persistence, a_restored_publisher_must_register_before_it_publishes) {
+  const StateFile file("unregistered");
+  fo::FederationObservatory original;
+  fixture::World world(original);
+  FO_REQUIRE(world.build(1, 1).ok());
+  FO_REQUIRE(original.save_state(file.path).ok());
+  fo::FederationObservatory restored;
+  FO_REQUIRE(restored.load_state(file.path).ok());
+  world.publisher().epoch = restored.coordinator_epoch();
+  fo::SiteRecord site;
+  site.id = fo::SiteId::unchecked("site-new");
+  site.generation = fo::SiteGeneration{1};
+  site.federation = world.publisher().federation;
+  const fo::Result<fo::IngestResult> refused =
+      restored.register_site(world.publisher().next(), site);
+  FO_REQUIRE(!refused.ok());
+  FO_CHECK(refused.error().code() == fo::ErrorCode::StaleBoot);
+  FO_REQUIRE(restored.register_publisher(world.publisher().next()).ok());
+  FO_CHECK(restored.register_site(world.publisher().next(), site).ok());
 }

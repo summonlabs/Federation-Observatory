@@ -24,6 +24,30 @@ class FederationClient::Impl {
   std::string peer;
   bool connected = false;
 
+  /// A message that could not be encoded completely must never be sent.
+  [[nodiscard]] Result<protocol::Frame> exchange(protocol::MessageType type, Encoder& encoder) {
+    if (encoder.failed()) {
+      return encoder.error();
+    }
+    return exchange(type, encoder.take());
+  }
+
+  [[nodiscard]] Result<protocol::PublicationAck> publication(protocol::MessageType type,
+                                                             Encoder& encoder) {
+    if (encoder.failed()) {
+      return encoder.error();
+    }
+    return publication(type, encoder.take());
+  }
+
+  [[nodiscard]] Result<protocol::ReplyPayload> query(protocol::MessageType type,
+                                                     Encoder& encoder) {
+    if (encoder.failed()) {
+      return encoder.error();
+    }
+    return query(type, encoder.take());
+  }
+
   [[nodiscard]] Result<protocol::Frame> exchange(protocol::MessageType type,
                                                  const std::vector<std::uint8_t>& payload) {
     if (!connected || !socket.valid()) {
@@ -47,16 +71,17 @@ class FederationClient::Impl {
     for (;;) {
       const Result<protocol::Frame> reply = reader->next(config.poll_millis);
       if (!reply.ok()) {
-        if (reply.code() == ErrorCode::ConnectionClosed) {
-          connected = false;
-        }
+        // Whatever failed, the position in the stream is lost: a later request could read
+        // the rest of this reply as its own.
+        connected = false;
         return reply.error();
       }
       if (reply.value().type == protocol::MessageType::Invalid) {
         // The poll quantum expired with a partial frame buffered; keep waiting.
         continue;
       }
-      if (reply.value().request_id != frame.request_id) {
+      if (reply.value().request_id != frame.request_id || !reply.value().is_reply()) {
+        connected = false;
         return Error(ErrorCode::ProtocolViolation,
                      "reply does not correspond to the outstanding request",
                      std::to_string(reply.value().request_id));
@@ -177,7 +202,7 @@ Result<protocol::HelloReply> FederationClient::hello(const PublisherId& publishe
   Encoder encoder;
   protocol::encode(encoder, request);
   const Result<protocol::Frame> reply =
-      impl_->exchange(protocol::MessageType::Hello, encoder.take());
+      impl_->exchange(protocol::MessageType::Hello, encoder);
   if (!reply.ok()) {
     return reply.error();
   }
@@ -207,7 +232,7 @@ Result<protocol::PublicationAck> FederationClient::register_publisher(const Publ
   request.role = std::move(role);
   Encoder encoder;
   protocol::encode(encoder, request);
-  return impl_->publication(protocol::MessageType::RegisterPublisher, encoder.take());
+  return impl_->publication(protocol::MessageType::RegisterPublisher, encoder);
 }
 
 #define FO_CLIENT_REGISTRATION(MethodName, MessageTypeName, RequestField)                    \
@@ -218,7 +243,7 @@ Result<protocol::PublicationAck> FederationClient::register_publisher(const Publ
     }                                                                                         \
     Encoder encoder;                                                                          \
     protocol::encode_publication(encoder, ctx, record);                                       \
-    return impl_->publication(protocol::MessageType::MessageTypeName, encoder.take());        \
+    return impl_->publication(protocol::MessageType::MessageTypeName, encoder);        \
   }
 
 FO_CLIENT_REGISTRATION(register_federation, RegisterFederation, FederationRecord)
@@ -252,7 +277,7 @@ Result<protocol::PublicationAck> FederationClient::publish_capability(
   request.capabilities = std::move(capabilities);
   Encoder encoder;
   protocol::encode(encoder, request);
-  return impl_->publication(protocol::MessageType::PublishCapability, encoder.take());
+  return impl_->publication(protocol::MessageType::PublishCapability, encoder);
 }
 
 Result<protocol::PublicationAck> FederationClient::publish_capacity(
@@ -269,7 +294,7 @@ Result<protocol::PublicationAck> FederationClient::publish_capacity(
   request.pools = std::move(pools);
   Encoder encoder;
   protocol::encode(encoder, request);
-  return impl_->publication(protocol::MessageType::PublishCapacity, encoder.take());
+  return impl_->publication(protocol::MessageType::PublishCapacity, encoder);
 }
 
 Result<protocol::PublicationAck> FederationClient::publish_migration_stage(
@@ -286,7 +311,7 @@ Result<protocol::PublicationAck> FederationClient::publish_migration_stage(
   request.detail = std::move(detail);
   Encoder encoder;
   protocol::encode(encoder, request);
-  return impl_->publication(protocol::MessageType::PublishMigrationStage, encoder.take());
+  return impl_->publication(protocol::MessageType::PublishMigrationStage, encoder);
 }
 
 Result<protocol::PublicationAck> FederationClient::retire_cluster(const PublicationContext& ctx,
@@ -303,7 +328,7 @@ Result<protocol::PublicationAck> FederationClient::retire_cluster(const Publicat
   request.reason = std::move(reason);
   Encoder encoder;
   protocol::encode(encoder, request);
-  return impl_->publication(protocol::MessageType::RetireCluster, encoder.take());
+  return impl_->publication(protocol::MessageType::RetireCluster, encoder);
 }
 
 Result<protocol::FenceReply> FederationClient::fence_publisher(const PublisherId& publisher,
@@ -321,7 +346,7 @@ Result<protocol::FenceReply> FederationClient::fence_publisher(const PublisherId
   Encoder encoder;
   protocol::encode(encoder, request);
   const Result<protocol::Frame> reply =
-      impl_->exchange(protocol::MessageType::FencePublisher, encoder.take());
+      impl_->exchange(protocol::MessageType::FencePublisher, encoder);
   if (!reply.ok()) {
     return reply.error();
   }
@@ -347,7 +372,7 @@ Result<protocol::FenceReply> FederationClient::fence_publisher(const PublisherId
     }                                                                              \
     Encoder encoder;                                                               \
     protocol::encode(encoder, query);                                              \
-    return impl_->query(protocol::MessageType::MessageTypeName, encoder.take());   \
+    return impl_->query(protocol::MessageType::MessageTypeName, encoder);   \
   }
 
 FO_CLIENT_QUERY(query_snapshot, QuerySnapshot, protocol::SnapshotQuery)

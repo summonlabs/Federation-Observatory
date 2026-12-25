@@ -2,13 +2,9 @@
 #pragma once
 
 #if defined(_WIN32) || defined(__CYGWIN__)
-#  if defined(FO_BUILD_SHARED)
-#    define FO_API __declspec(dllexport)
-#  elif defined(FO_USE_SHARED)
-#    define FO_API __declspec(dllimport)
-#  else
-#    define FO_API
-#  endif
+// The shared library exports every symbol (WINDOWS_EXPORT_ALL_SYMBOLS). Marking whole
+// classes with dllexport would also claim to export their standard library members.
+#  define FO_API
 #  define FO_HIDDEN
 #elif defined(__GNUC__) || defined(__clang__)
 #  define FO_API __attribute__((visibility("default")))

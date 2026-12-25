@@ -193,6 +193,19 @@ PoolEligibility evaluate_pool(const WorkloadRecord* workload, const ArtifactReco
                                 " and not the pool architecture " +
                                 accelerator_class->architecture);
     }
+    if (!artifact->minimum_compute_capability.empty()) {
+      if (accelerator_class == nullptr || accelerator_class->compute_capability.empty()) {
+        any_undecided = true;
+        result.notes.emplace_back("the compute capability of this pool is unpublished");
+      } else if (compare_version_strings(accelerator_class->compute_capability,
+                                         artifact->minimum_compute_capability) < 0) {
+        any_failure = true;
+        note_reason(result, StrandingReason::ArtifactIncompatibility);
+        result.notes.emplace_back("the artifact needs compute capability " +
+                                  artifact->minimum_compute_capability + " and the pool provides " +
+                                  accelerator_class->compute_capability);
+      }
+    }
   }
 
   // Artifact format / kernel format / state format support.
@@ -251,6 +264,25 @@ PoolEligibility evaluate_pool(const WorkloadRecord* workload, const ArtifactReco
     }
   }
 
+  // Driver ABI.
+  if (artifact != nullptr && !artifact->driver_abi.empty()) {
+    if (runtime == nullptr || runtime->driver_abi.empty()) {
+      any_undecided = true;
+      result.notes.emplace_back("the target runtime does not publish a driver ABI");
+    } else if (runtime->driver_abi != artifact->driver_abi) {
+      any_failure = true;
+      note_reason(result, StrandingReason::DriverMismatch);
+      result.notes.emplace_back("the artifact requires driver ABI " + artifact->driver_abi +
+                                " but the target publishes " + runtime->driver_abi);
+    }
+  }
+
+  // Isolation the workload requires.
+  if (workload != nullptr) {
+    require_text(workload->isolation_requirement, CapabilityKey::SecurityIsolation,
+                 StrandingReason::IsolationRequirement, "isolation");
+  }
+
   // Workload-declared requirements.
   if (workload != nullptr) {
     for (const CapabilityRequirement& requirement : workload->requirements) {
@@ -281,6 +313,21 @@ PoolEligibility evaluate_pool(const WorkloadRecord* workload, const ArtifactReco
                                   std::to_string(accelerator_class->memory_bytes_per_device));
       }
     }
+  }
+
+  // Accelerator classes the workload accepts. A constraint found above says why this class
+  // does not fit; the refusal of the class is the reason only where nothing else explains it.
+  if (kind == ResourceKind::Accelerator && workload != nullptr && accelerator_class != nullptr &&
+      !workload->acceptable_accelerator_classes.empty() &&
+      std::find(workload->acceptable_accelerator_classes.begin(),
+                workload->acceptable_accelerator_classes.end(),
+                accelerator_class->id) == workload->acceptable_accelerator_classes.end()) {
+    if (!any_failure) {
+      note_reason(result, StrandingReason::UnsupportedAcceleratorCapability);
+    }
+    any_failure = true;
+    result.notes.emplace_back("the workload does not accept accelerator class " +
+                              accelerator_class->id.value());
   }
 
   // Policy admissibility.
@@ -685,6 +732,9 @@ Result<FragmentationFinding> analyze_fragmentation(const FederationSnapshot& sna
   // publishes no domain is treated as its own cluster-scoped placement domain, which is
   // stated in the evidence rather than assumed silently.
   std::map<DomainId, DomainCapacity> domain_map;
+  // A cluster belongs to the domain it names, or else to the registered domain that lists it
+  // as a member (the first one in identifier order).
+  std::map<ClusterId, DomainId> listed_in;
   bool synthesized_domains = false;
   for (const DomainRecord& domain : snapshot.domains) {
     if (!finding.federation.empty() && domain.federation != finding.federation) {
@@ -696,6 +746,9 @@ Result<FragmentationFinding> analyze_fragmentation(const FederationSnapshot& sna
     capacity.site = domain.site;
     capacity.clusters = domain.clusters;
     domain_map[domain.id] = capacity;
+    for (const ClusterId& member : domain.clusters) {
+      listed_in.emplace(member, domain.id);
+    }
   }
 
   StrandedCapacityRequest request;
@@ -711,9 +764,16 @@ Result<FragmentationFinding> analyze_fragmentation(const FederationSnapshot& sna
     DomainId domain_id;
     DomainKind domain_kind = DomainKind::Cluster;
     const ClusterRecord* cluster = snapshot.find_cluster(row.cluster);
-    if (cluster != nullptr && !cluster->domain.empty()) {
-      domain_id = cluster->domain;
-      const DomainRecord* record = snapshot.find_domain(cluster->domain);
+    DomainId registered = cluster != nullptr ? cluster->domain : DomainId{};
+    if (registered.empty()) {
+      const auto listed = listed_in.find(row.cluster);
+      if (listed != listed_in.end()) {
+        registered = listed->second;
+      }
+    }
+    if (!registered.empty()) {
+      domain_id = registered;
+      const DomainRecord* record = snapshot.find_domain(registered);
       domain_kind = record != nullptr ? record->kind : DomainKind::Cluster;
     } else {
       domain_id = DomainId::unchecked(row.cluster.value());
@@ -1046,6 +1106,9 @@ Result<MismatchAnalysis> analyze_mismatch(const FederationSnapshot& snapshot,
       bool undecided = false;
       for (const CapabilityRequirement& requirement : workload.requirements) {
         const CapabilityCheck check = evaluate_requirement(requirement, effective);
+        if (requirement.optional) {
+          continue;  // Not meeting it is a fallback, not a mismatch.
+        }
         if (check.satisfied == Tri::No) {
           failed = true;
           break;
@@ -1201,6 +1264,9 @@ Result<MismatchAnalysis> analyze_mismatch(const FederationSnapshot& snapshot,
   analysis.precision = Precision::Derived;
   analysis.evidence_class = clusters.empty() ? snapshot.evidence_class
                                              : clusters.front()->stamp.evidence_class;
+  for (const ClusterRecord* cluster : clusters) {
+    analysis.evidence_class = weaker(analysis.evidence_class, cluster->stamp.evidence_class);
+  }
   const Status s = analysis.evidence.add(
       Provenance::DerivedAnalysis, analysis.evidence_class, "mismatch-analysis", Precision::Derived,
       "aggregated mismatch over " + std::to_string(clusters.size()) +
@@ -1371,7 +1437,29 @@ Result<DriftReport> analyze_drift(const FederationSnapshot& snapshot, const Drif
         report.findings.push_back(std::move(finding));
       }
     }
+    for (const SiteRecord& site : snapshot.sites) {
+      if (!intended.expected_sites.empty() &&
+          std::find(intended.expected_sites.begin(), intended.expected_sites.end(), site.id) ==
+              intended.expected_sites.end()) {
+        DriftFinding finding;
+        finding.kind = DriftKind::UnexpectedSite;
+        finding.subject = site.id.value();
+        finding.intended = "not listed in the intended federation";
+        finding.observed = "present in the observed federation";
+        finding.basis = ReasonBasis::Derived;
+        finding.precision = intended.precision;
+        finding.evidence_class = site.stamp.evidence_class;
+        const Status s = finding.evidence.add(Provenance::ExternalInventory, intended.evidence_class,
+                                              "intended-state", intended.precision,
+                                              "intended state does not list this site");
+        (void)s;
+        report.findings.push_back(std::move(finding));
+      }
+    }
     for (const ClusterRecord& cluster : snapshot.clusters) {
+      if (cluster.currentness == Currentness::Retired) {
+        continue;  // It left the federation; its record is history.
+      }
       if (std::find(intended.expected_clusters.begin(), intended.expected_clusters.end(),
                     cluster.id) == intended.expected_clusters.end() &&
           !intended.expected_clusters.empty()) {
@@ -1404,7 +1492,12 @@ Result<DriftReport> analyze_drift(const FederationSnapshot& snapshot, const Drif
         continue;
       }
       DriftFinding finding;
-      finding.kind = DriftKind::CapabilityMismatch;
+      // What a cluster accepts as an artifact is reported as its own kind of drift.
+      const CapabilityCategory category = expected.key.category();
+      finding.kind = category == CapabilityCategory::ArtifactFormat ||
+                             category == CapabilityCategory::KernelFormat
+                         ? DriftKind::ArtifactCompatibilityDrift
+                         : DriftKind::CapabilityMismatch;
       finding.subject = expected.cluster.value() + "/" + expected.key.to_string();
       finding.intended = requirement.to_string();
       finding.observed = check.observed.known() ? check.observed.to_string() : std::string("UNKNOWN");
@@ -1513,33 +1606,36 @@ Result<DriftReport> analyze_drift(const FederationSnapshot& snapshot, const Drif
       finding.precision = weakest(old_placement.stamp.precision, new_placement.stamp.precision);
       finding.evidence_class =
           weaker(old_placement.stamp.evidence_class, new_placement.stamp.evidence_class);
-      bool emit = false;
+      // Each change is a finding of its own; one must not overwrite another.
+      const DriftFinding base = finding;
       if (old_placement.selected != new_placement.selected) {
         finding.kind = DriftKind::PlacementTargetChanged;
         finding.intended = "selected " + old_placement.selected.value();
         finding.observed = "selected " + new_placement.selected.value();
-        emit = true;
         const Status s = finding.evidence.add(
             Provenance::Scheduler, new_placement.stamp.evidence_class, "placement-history",
             Precision::Derived,
             "placement target changed between the two observation windows; a change is not by "
             "itself a regression");
         (void)s;
+        report.findings.push_back(finding);
       }
       if (old_placement.compatibility_constrained != new_placement.compatibility_constrained) {
+        finding = base;
         finding.kind = DriftKind::PlacementCompatibilityChanged;
         finding.intended = std::string("compatibility_constrained=") +
                            std::string(fo::to_string(old_placement.compatibility_constrained));
         finding.observed = std::string("compatibility_constrained=") +
                            std::string(fo::to_string(new_placement.compatibility_constrained));
-        emit = true;
+        report.findings.push_back(finding);
       }
       if (!old_placement.fallback_required && new_placement.fallback_required) {
+        finding = base;
         finding.kind = DriftKind::PlacementFallbackIntroduced;
         finding.intended = "no fallback";
         finding.observed = new_placement.fallback_detail.empty() ? "fallback required"
                                                                  : new_placement.fallback_detail;
-        emit = true;
+        report.findings.push_back(finding);
       }
       // Rejection reason set differences.
       std::vector<std::string> old_reasons;
@@ -1591,9 +1687,6 @@ Result<DriftReport> analyze_drift(const FederationSnapshot& snapshot, const Drif
           rejection.evidence_class = finding.evidence_class;
           report.findings.push_back(std::move(rejection));
         }
-      }
-      if (emit) {
-        report.findings.push_back(std::move(finding));
       }
     }
   }

@@ -30,6 +30,9 @@ class FO_API Socket {
   [[nodiscard]] std::intptr_t handle() const noexcept { return handle_; }
   void close() noexcept;
   [[nodiscard]] Status shutdown_send() noexcept;
+  /// End the connection in both directions without releasing the handle. A thread that is
+  /// blocked on this socket returns, and it stays the one that closes it.
+  void abort() const noexcept;
   [[nodiscard]] Status set_nodelay(bool enabled) noexcept;
   [[nodiscard]] Status set_keepalive(bool enabled) noexcept;
   [[nodiscard]] std::string peer_address() const;

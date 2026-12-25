@@ -199,3 +199,84 @@ FO_TEST(drift, kinds_are_classified) {
   FO_CHECK(requires_intended_state(fo::DriftKind::ClusterMissing));
   FO_CHECK(!requires_intended_state(fo::DriftKind::PlacementRejectionIntroduced));
 }
+
+FO_TEST(drift, every_change_of_a_placement_is_reported) {
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(2, 1).ok());
+  fo::WorkloadClassRecord workload_class;
+  workload_class.id = fo::WorkloadClassId::unchecked("wc-1");
+  FO_REQUIRE(observatory.register_workload_class(world.publisher().next(), workload_class).ok());
+  fo::WorkloadRecord workload;
+  workload.id = fo::WorkloadId::unchecked("wl-1");
+  workload.generation = fo::WorkloadGeneration{1};
+  workload.workload_class = workload_class.id;
+  FO_REQUIRE(observatory.register_workload(world.publisher().next(), workload).ok());
+  publish_placement(world, "p-1", "wl-1", "cluster-0", 1000);
+  fo::PlacementRecord changed;
+  changed.id = fo::PlacementId::unchecked("p-2");
+  changed.generation = fo::PlacementGeneration{1};
+  changed.workload = workload.id;
+  changed.workload_generation = fo::WorkloadGeneration{1};
+  changed.federation = world.publisher().federation;
+  changed.selected = fo::ClusterId::unchecked("cluster-1");
+  changed.candidate_completeness = fo::CandidateSetCompleteness::SelectedOnly;
+  changed.compatibility_constrained = fo::Tri::Yes;
+  changed.fallback_required = true;
+  fo::PublicationContext context = world.publisher().next();
+  context.observed_at = 5000;
+  FO_REQUIRE(observatory.publish_placement(context, changed).ok());
+
+  fo::DriftRequest request;
+  request.federation = world.publisher().federation;
+  request.behavior_window_supplied = true;
+  request.before_window.from = 1;
+  request.before_window.to = 2000;
+  request.after_window.from = 2000;
+  request.after_window.to = 9000;
+  const fo::DriftReport report = FO_UNWRAP(observatory.drift(request));
+  FO_CHECK_EQ(report.count_of(fo::DriftKind::PlacementTargetChanged), 1u);
+  FO_CHECK_EQ(report.count_of(fo::DriftKind::PlacementCompatibilityChanged), 1u);
+  FO_CHECK_EQ(report.count_of(fo::DriftKind::PlacementFallbackIntroduced), 1u);
+}
+
+FO_TEST(drift, unexpected_sites_and_artifact_support_are_reported) {
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(4, 1).ok());
+  fo::IntendedFederationState intended;
+  intended.federation = world.publisher().federation;
+  intended.generation = fo::FederationGeneration{1};
+  intended.expected_sites = {fo::SiteId::unchecked("site-0")};
+  fo::IntendedFederationState::ExpectedCapability format;
+  format.cluster = fo::ClusterId::unchecked("cluster-0");
+  format.key.key = fo::CapabilityKey::ArtifactFormats;
+  format.comparator = fo::CapabilityComparator::AnyOf;
+  format.value = FO_UNWRAP(fo::CapabilityValue::text_set({"spirv"}));
+  intended.expected_capabilities.push_back(format);
+  fo::DriftRequest request;
+  request.federation = world.publisher().federation;
+  request.intended = &intended;
+  const fo::DriftReport report = FO_UNWRAP(observatory.drift(request));
+  FO_CHECK_EQ(report.count_of(fo::DriftKind::UnexpectedSite), 1u);
+  FO_CHECK_EQ(report.count_of(fo::DriftKind::ArtifactCompatibilityDrift), 1u);
+}
+
+FO_TEST(drift, a_retired_cluster_is_not_an_unexpected_one) {
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(2, 1).ok());
+  FO_REQUIRE(observatory
+                 .retire_cluster(world.publisher().next(), world.clusters()[1],
+                                 fo::ClusterGeneration{1}, "decommissioned")
+                 .ok());
+  fo::IntendedFederationState intended;
+  intended.federation = world.publisher().federation;
+  intended.generation = fo::FederationGeneration{1};
+  intended.expected_clusters = {world.clusters()[0]};
+  fo::DriftRequest request;
+  request.federation = world.publisher().federation;
+  request.intended = &intended;
+  const fo::DriftReport report = FO_UNWRAP(observatory.drift(request));
+  FO_CHECK_EQ(report.count_of(fo::DriftKind::UnexpectedCluster), 0u);
+}

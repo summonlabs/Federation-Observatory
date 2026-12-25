@@ -725,12 +725,12 @@ Status SyntheticFederation::run(SyntheticStep step) {
           cluster.currentness = Currentness::Current;
           cluster.stamp = impl_->stamp();
           if (!with_domain) {
-            const Status note = cluster.evidence.add(
+            const Status remark = cluster.evidence.add(
                 Provenance::SyntheticBackend, EvidenceClass::Synthetic, "synthetic-scenario",
                 Precision::Exact,
                 "synthetic cluster; this is NOT a physical cluster and the multi-cluster "
                 "federation is SYNTHETIC");
-            (void)note;
+            (void)remark;
           }
           const Status emitted = impl_->sink->emit_cluster(std::move(cluster));
           if (!emitted.ok()) {

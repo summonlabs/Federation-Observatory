@@ -230,3 +230,85 @@ FO_TEST(stranded, ledger_identity_is_enforced) {
   FO_CHECK_EQ(valid.value().committed(), 4u);
   FO_CHECK(valid.value().validate().ok());
 }
+
+// Capacity that the compatibility verdict rules out must not be counted as usable.
+FO_TEST(stranded, capacity_that_the_artifact_cannot_use_is_not_usable) {
+  const auto usable_with = [](auto change_artifact, auto change_workload,
+                              fo::StrandingReason reason) {
+    fo::FederationObservatory observatory;
+    fixture::World world(observatory);
+    FO_REQUIRE(world.build(1, 1).ok());
+    fo::WorkloadClassRecord workload_class;
+    workload_class.id = fo::WorkloadClassId::unchecked("wc-train");
+    FO_REQUIRE(observatory.register_workload_class(world.publisher().next(), workload_class).ok());
+    fo::AcceleratorClassRecord other;
+    other.id = fo::AcceleratorClassId::unchecked("accel-other");
+    other.capability_generation = fo::AcceleratorCapabilityGeneration{1};
+    FO_REQUIRE(observatory.register_accelerator_class(world.publisher().next(), other).ok());
+    fo::ArtifactRecord artifact;
+    artifact.id = fo::ArtifactId::unchecked("artifact-1");
+    artifact.generation = fo::ArtifactGeneration{1};
+    artifact.kind = fo::ArtifactKind::DeviceImage;
+    artifact.target_architectures = {"sm_90"};
+    change_artifact(artifact);
+    FO_REQUIRE(observatory.register_artifact(world.publisher().next(), artifact).ok());
+    fo::WorkloadRecord workload;
+    workload.id = fo::WorkloadId::unchecked("wl-1");
+    workload.generation = fo::WorkloadGeneration{1};
+    workload.workload_class = workload_class.id;
+    workload.artifact = artifact.id;
+    change_workload(workload);
+    FO_REQUIRE(observatory.register_workload(world.publisher().next(), workload).ok());
+    const fo::StrandedCapacityReport report = stranded(world);
+    FO_REQUIRE(report.closes());
+    if (reason != fo::StrandingReason::None) {
+      FO_CHECK_EQ(report.findings.front().breakdown.stranded_by_primary_reason.get(reason), 4u);
+    }
+    return report.summary.usable;
+  };
+  const auto same_artifact = [](fo::ArtifactRecord&) {};
+  const auto same_workload = [](fo::WorkloadRecord&) {};
+  FO_CHECK_EQ(usable_with(same_artifact, same_workload, fo::StrandingReason::None), 4u);
+  FO_CHECK_EQ(usable_with([](fo::ArtifactRecord& a) { a.driver_abi = "999.9"; }, same_workload,
+                          fo::StrandingReason::DriverMismatch),
+              0u);
+  FO_CHECK_EQ(usable_with([](fo::ArtifactRecord& a) { a.minimum_compute_capability = "12.0"; },
+                          same_workload, fo::StrandingReason::ArtifactIncompatibility),
+              0u);
+  FO_CHECK_EQ(usable_with(same_artifact,
+                          [](fo::WorkloadRecord& w) {
+                            w.acceptable_accelerator_classes = {
+                                fo::AcceleratorClassId::unchecked("accel-other")};
+                          },
+                          fo::StrandingReason::UnsupportedAcceleratorCapability),
+              0u);
+  // The clusters publish nothing about isolation, so the requirement cannot be decided.
+  FO_CHECK_EQ(usable_with(same_artifact,
+                          [](fo::WorkloadRecord& w) { w.isolation_requirement = "vm"; },
+                          fo::StrandingReason::None),
+              0u);
+}
+
+FO_TEST(stranded, an_optional_requirement_is_not_a_mismatch) {
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(1, 1).ok());
+  fo::WorkloadClassRecord workload_class;
+  workload_class.id = fo::WorkloadClassId::unchecked("wc-train");
+  FO_REQUIRE(observatory.register_workload_class(world.publisher().next(), workload_class).ok());
+  fo::WorkloadRecord workload;
+  workload.id = fo::WorkloadId::unchecked("wl-1");
+  workload.generation = fo::WorkloadGeneration{1};
+  workload.workload_class = workload_class.id;
+  fo::CapabilityRequirement bf16;
+  bf16.key.key = fo::CapabilityKey::PrecisionBf16;
+  bf16.comparator = fo::CapabilityComparator::Present;
+  bf16.optional = true;
+  workload.requirements.push_back(bf16);
+  FO_REQUIRE(observatory.register_workload(world.publisher().next(), workload).ok());
+  const fo::MismatchAnalysis analysis =
+      FO_UNWRAP(observatory.mismatch_analysis(fo::MismatchAnalysisRequest{}));
+  FO_REQUIRE(analysis.by_workload_class.size() == 1);
+  FO_CHECK_EQ(analysis.by_workload_class.front().satisfied, 1u);
+  FO_CHECK_EQ(analysis.by_workload_class.front().missing, 0u);
+}

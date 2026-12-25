@@ -85,6 +85,10 @@ int main(int argc, char** argv) {
       std::printf("  - %s\n", failure.c_str());
     }
   }
+  if (passed + failed == 0) {
+    std::printf("no test matches the filter\n");
+    return 1;
+  }
   return failed == 0 ? 0 : 1;
 }
 

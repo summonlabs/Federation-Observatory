@@ -133,7 +133,6 @@ class FO_API FrameReader {
   const Bounds* bounds_ = nullptr;
   std::vector<std::uint8_t> buffer_;
   std::size_t buffered_ = 0;
-  bool header_consumed_ = false;
 };
 
 // ---------------------------------------------------------------------------

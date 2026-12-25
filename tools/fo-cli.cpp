@@ -13,6 +13,7 @@
 // second source of truth for the same facts, and two sources of truth is precisely what
 // this runtime exists to avoid.
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1068,11 +1069,11 @@ struct Options {
 };
 
 bool parse_unsigned(const std::string& text, std::uint64_t limit, std::uint64_t& out) {
-  if (text.empty()) return false;
-  char* end = nullptr;
-  const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
-  if (end == nullptr || *end != '\0' || value > limit) return false;
-  out = static_cast<std::uint64_t>(value);
+  std::uint64_t value = 0;
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, value, 10);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || value > limit) return false;
+  out = value;
   return true;
 }
 

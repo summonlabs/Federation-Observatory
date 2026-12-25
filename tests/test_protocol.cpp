@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "federation_observatory/client.hpp"
+#include "federation_observatory/net.hpp"
 #include "federation_observatory/protocol.hpp"
 #include "harness.hpp"
 
@@ -315,4 +317,94 @@ FO_TEST(protocol, message_type_classification) {
   FO_CHECK(!fo::protocol::is_publication(fo::protocol::MessageType::FencePublisher));
   FO_CHECK_EQ(std::string(fo::protocol::to_string(fo::protocol::MessageType::FencePublisher)),
               std::string("FENCE_PUBLISHER"));
+}
+
+// The frame says how long the payload is; the payload decoder must agree with it.
+FO_TEST(protocol, trailing_bytes_behind_a_message_are_rejected) {
+  fo::PublicationContext context;
+  context.publisher = fo::PublisherId::unchecked("publisher-1");
+  context.boot = fo::BootGeneration{1};
+  context.coordinator_epoch = fo::CoordinatorEpoch{1};
+  context.federation = fo::FederationId::unchecked("fed-1");
+  context.sequence = fo::Sequence{1};
+  const auto check = [](const auto& message, auto decode) {
+    fo::Encoder encoder;
+    fo::protocol::encode(encoder, message);
+    std::vector<std::uint8_t> bytes = encoder.take();
+    fo::Decoder exact(bytes.data(), bytes.size(), 1u << 20);
+    FO_CHECK(decode(exact).ok());
+    bytes.push_back(0);
+    fo::Decoder longer(bytes.data(), bytes.size(), 1u << 20);
+    FO_CHECK(!decode(longer).ok());
+  };
+  fo::protocol::RegisterPublisherRequest registration;
+  registration.context = context;
+  check(registration, fo::protocol::decode_register_publisher);
+  check(fo::protocol::FenceRequest{context.publisher, context.boot, "why", ""},
+        fo::protocol::decode_fence);
+  fo::protocol::RetireClusterRequest retire;
+  retire.context = context;
+  retire.cluster = fo::ClusterId::unchecked("cluster-1");
+  check(retire, fo::protocol::decode_retire_cluster);
+  fo::protocol::CapacityPublicationRequest capacity;
+  capacity.context = context;
+  capacity.cluster = retire.cluster;
+  check(capacity, fo::protocol::decode_capacity_publication);
+  check(fo::protocol::SnapshotQuery{}, fo::protocol::decode_snapshot_query);
+  check(fo::protocol::DriftQuery{}, fo::protocol::decode_drift_query);
+  check(fo::protocol::PublicationAck{}, fo::protocol::decode_publication_ack);
+  check(fo::protocol::ReplyPayload{}, fo::protocol::decode_reply);
+
+  fo::FederationRecord record;
+  record.id = context.federation;
+  record.generation = fo::FederationGeneration{1};
+  fo::Encoder encoder;
+  fo::protocol::encode_publication(encoder, context, record);
+  std::vector<std::uint8_t> bytes = encoder.take();
+  bytes.push_back(0);
+  fo::Decoder decoder(bytes.data(), bytes.size(), 1u << 20);
+  fo::PublicationContext ignored;
+  FO_CHECK(!fo::protocol::decode_federation_publication(decoder, ignored).ok());
+}
+
+FO_TEST(protocol, a_client_does_not_reuse_a_stream_that_lost_its_order) {
+  FO_REQUIRE(fo::net::initialize_sockets().ok());
+  fo::net::TcpListener listener = FO_UNWRAP(fo::net::TcpListener::bind("127.0.0.1", 0, 1));
+  fo::ClientConfig config;
+  config.port = listener.port();
+  config.poll_millis = 1;
+  fo::FederationClient client = FO_UNWRAP(fo::FederationClient::connect(config));
+  fo::net::Socket peer;
+  while (!peer.valid()) {
+    peer = FO_UNWRAP(listener.accept(50));
+  }
+  // An answer to a request that was never made is already waiting.
+  const std::vector<std::uint8_t> stray =
+      frame_bytes(fo::protocol::MessageType::Reply,
+                  fo::protocol::frame_flag(fo::protocol::FrameFlags::Reply), 77, {});
+  FO_REQUIRE(peer.write_all(stray.data(), stray.size()).ok());
+  FO_CHECK(!client.query_health().ok());
+  FO_CHECK(!client.connected());
+  const fo::Result<fo::protocol::ReplyPayload> second = client.query_health();
+  FO_CHECK(second.code() == fo::ErrorCode::ConnectionClosed);
+}
+
+FO_TEST(protocol, a_message_that_does_not_fit_its_encoding_is_not_sent) {
+  FO_REQUIRE(fo::net::initialize_sockets().ok());
+  fo::net::TcpListener listener = FO_UNWRAP(fo::net::TcpListener::bind("127.0.0.1", 0, 1));
+  fo::ClientConfig config;
+  config.port = listener.port();
+  config.poll_millis = 1;
+  fo::FederationClient client = FO_UNWRAP(fo::FederationClient::connect(config));
+  fo::net::Socket peer;
+  while (!peer.valid()) {
+    peer = FO_UNWRAP(listener.accept(50));
+  }
+  // The peer has gone, so a request that is sent ends with a connection error.
+  peer.close();
+  const fo::Result<fo::protocol::FenceReply> result =
+      client.fence_publisher(fo::PublisherId::unchecked("publisher-1"), fo::BootGeneration{1},
+                             std::string(fo::kMaxStringFieldBytes + 1, 'x'), "");
+  FO_REQUIRE(!result.ok());
+  FO_CHECK(result.code() == fo::ErrorCode::BoundExceeded);
 }

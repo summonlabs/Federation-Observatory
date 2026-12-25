@@ -26,6 +26,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <fcntl.h>
 #include <sys/types.h>
@@ -236,9 +237,10 @@ bool ChildProcess::exited() const {
       ::WaitForSingleObject(reinterpret_cast<HANDLE>(handle_), 0);
   return result == WAIT_OBJECT_0;
 #else
-  int status = 0;
-  const pid_t result = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
-  return result == static_cast<pid_t>(pid_);
+  // Only look: reaping here would lose the exit status that wait() has to report.
+  siginfo_t info{};
+  return ::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+         info.si_pid == static_cast<pid_t>(pid_);
 #endif
 }
 

@@ -93,19 +93,16 @@ std::vector<std::string> split_lines(std::string_view text) {
   return lines;
 }
 
-std::string environment_variable(const char* name) {
 #ifdef _WIN32
+std::string environment_variable(const char* name) {
   char buffer[512] = {0};
   const DWORD length = ::GetEnvironmentVariableA(name, buffer, sizeof(buffer));
   if (length == 0 || length >= sizeof(buffer)) {
     return std::string();
   }
   return std::string(buffer, length);
-#else
-  const char* value = std::getenv(name);
-  return value != nullptr ? std::string(value) : std::string();
-#endif
 }
+#endif
 
 CapabilityEntry make_capability(CapabilityKey key, CapabilityValue value) {
   CapabilityEntry entry;

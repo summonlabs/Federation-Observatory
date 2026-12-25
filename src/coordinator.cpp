@@ -11,16 +11,20 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -45,8 +49,8 @@ protocol::Frame make_reply(const protocol::Frame& request, protocol::ReplyPayloa
   protocol::encode(encoder, payload);
   if (encoder.failed()) {
     protocol::ReplyPayload failure;
-    failure.code = ErrorCode::Internal;
-    failure.message = "the coordinator could not encode its reply";
+    failure.code = encoder.error().code();
+    failure.message = "the coordinator could not encode its reply: " + encoder.error().message();
     Encoder fallback;
     protocol::encode(fallback, failure);
     reply.type = protocol::MessageType::Failure;
@@ -84,6 +88,9 @@ protocol::Frame make_publication_reply(const protocol::Frame& request,
   ack.sequence_gap = result.value().sequence_gap;
   Encoder encoder;
   protocol::encode(encoder, ack);
+  if (encoder.failed()) {
+    return make_error_reply(request, encoder.error().code(), encoder.error().message());
+  }
   reply.payload = encoder.take();
   return reply;
 }
@@ -109,8 +116,9 @@ Status CoordinatorConfig::validate() const {
   if (!bounds_status.ok()) {
     return bounds_status.error();
   }
-  if (worker_threads == 0 || worker_threads > 64) {
-    return fail(ErrorCode::InvalidArgument, "worker thread count must be between 1 and 64");
+  if (worker_threads == 0 || worker_threads > std::min<std::size_t>(64, bounds.max_threads)) {
+    return fail(ErrorCode::InvalidArgument,
+                "worker thread count must be between 1 and 64 and within the thread bound");
   }
   if (accept_threads == 0 || accept_threads > 8) {
     return fail(ErrorCode::InvalidArgument, "accept thread count must be between 1 and 8");
@@ -151,6 +159,9 @@ class FederationCoordinator::Impl {
   net::TcpListener listener;
   std::string coordinator_id;
 
+  /// Serializes start() and stop(): two concurrent stops must not join the same threads.
+  std::mutex lifecycle_mutex;
+
   std::atomic<bool> running{false};
   std::atomic<bool> stopping{false};
   /// Set by a SHUTDOWN frame. A closed control channel is NOT a stop request: a
@@ -164,6 +175,8 @@ class FederationCoordinator::Impl {
   std::mutex connections_mutex;
   std::map<std::uint64_t, std::shared_ptr<net::Socket>> connections;
   std::uint64_t next_connection_id = 0;
+  /// The publisher each connection registered, for max_connections_per_publisher.
+  std::map<std::uint64_t, PublisherId> connection_publishers;
   /// A connection's thread and the flag it sets as its last act.
   struct ConnectionThread {
     std::thread thread;
@@ -197,8 +210,39 @@ class FederationCoordinator::Impl {
     std::fflush(log_file);
   }
 
+  /// Record in the operational log what was accepted and what was refused.
+  void log_frame(const protocol::Frame& frame, const std::string& peer, bool accepted);
+
   [[nodiscard]] Result<protocol::Frame> dispatch(const protocol::Frame& frame,
                                                  const std::string& peer);
+
+  /// Dispatch one frame and make sure that whatever happens is answered.
+  [[nodiscard]] Result<protocol::Frame> serve(const protocol::Frame& frame,
+                                              const std::string& peer);
+
+  /// Give a connection one of the places its publisher may hold.
+  [[nodiscard]] bool bind_publisher(std::uint64_t connection, const PublisherId& publisher) {
+    std::lock_guard<std::mutex> lock(connections_mutex);
+    std::size_t held = 0;
+    for (const auto& entry : connection_publishers) {
+      if (entry.first != connection && entry.second == publisher) {
+        ++held;
+      }
+    }
+    if (held >= config.bounds.max_connections_per_publisher) {
+      return false;
+    }
+    connection_publishers[connection] = publisher;
+    return true;
+  }
+
+  void unbind_publisher(std::uint64_t connection) {
+    std::lock_guard<std::mutex> lock(connections_mutex);
+    connection_publishers.erase(connection);
+  }
+
+  /// Stop serving and persist. The caller holds lifecycle_mutex.
+  [[nodiscard]] Status stop_serving();
 };
 
 namespace {
@@ -260,7 +304,8 @@ protocol::ReplyPayload reply_from_mismatch(const MismatchAnalysis& analysis) {
   return payload;
 }
 
-protocol::ReplyPayload reply_from_snapshot(const FederationSnapshot& snapshot) {
+protocol::ReplyPayload reply_from_snapshot(const FederationSnapshot& snapshot,
+                                           const protocol::SnapshotQuery& query) {
   protocol::ReplyPayload payload;
   payload.code = ErrorCode::Ok;
   payload.message = "federation snapshot";
@@ -288,6 +333,29 @@ protocol::ReplyPayload reply_from_snapshot(const FederationSnapshot& snapshot) {
                                      {"fenced", status.fenced ? "yes" : "no"},
                                      {"watermark", status.watermark.to_string()}}));
   }
+  if (query.include_history) {
+    for (const PlacementRecord& placement : snapshot.placements) {
+      payload.rows.push_back(
+          wire_row({{"placement", placement.id.value()},
+                    {"generation", placement.generation.to_string()},
+                    {"workload", placement.workload.value()},
+                    {"selected", placement.selected.value()},
+                    {"currentness", std::string(fo::to_string(placement.currentness))}}));
+    }
+    for (const MigrationRecord& migration : snapshot.migrations) {
+      payload.rows.push_back(
+          wire_row({{"migration", migration.id.value()},
+                    {"generation", migration.generation.to_string()},
+                    {"workload", migration.workload.value()},
+                    {"stage", std::string(fo::to_string(migration.stage))},
+                    {"currentness", std::string(fo::to_string(migration.currentness))}}));
+    }
+  }
+  if (payload.rows.size() > query.max_records) {
+    payload.message += " (" + std::to_string(query.max_records) + " of " +
+                       std::to_string(payload.rows.size()) + " rows, limited by the query)";
+    payload.rows.resize(static_cast<std::size_t>(query.max_records));
+  }
   return payload;
 }
 
@@ -298,6 +366,15 @@ Result<protocol::Frame> FederationCoordinator::Impl::dispatch(const protocol::Fr
   const bool fence_allowed = config.allow_fence;
   const std::string& admin_token = config.admin_token;
   FederationObservatory& obs = *observatory;
+
+  if ((frame.type == protocol::MessageType::Heartbeat ||
+       frame.type == protocol::MessageType::QueryHealth ||
+       frame.type == protocol::MessageType::QueryBounds ||
+       frame.type == protocol::MessageType::Shutdown) &&
+      !frame.payload.empty()) {
+    return make_error_reply(frame, ErrorCode::ProtocolViolation,
+                            "this message type carries no payload");
+  }
 
   switch (frame.type) {
     case protocol::MessageType::Hello: {
@@ -362,6 +439,17 @@ Result<protocol::Frame> FederationCoordinator::Impl::dispatch(const protocol::Fr
       if (!fenced.ok()) {
         return make_error_reply(frame, fenced.error().code(), fenced.error().message(),
                                 fenced.error().detail());
+      }
+      if (!config.state_path.empty() && running.load()) {
+        // A fence is permanent. It must be on disk before it is confirmed, or a crash would
+        // give the fenced boot identity its authority back.
+        const Status saved = obs.save_state(config.state_path);
+        if (!saved.ok()) {
+          return make_error_reply(frame, ErrorCode::Internal,
+                                  "the publisher is fenced, but the fence could not be stored and "
+                                  "would not survive a restart",
+                                  saved.error().to_string());
+        }
       }
       protocol::ReplyPayload payload;
       payload.code = ErrorCode::Ok;
@@ -586,7 +674,7 @@ Result<protocol::Frame> FederationCoordinator::Impl::dispatch(const protocol::Fr
         const SnapshotHandle handle = query.value().federation.empty()
                                           ? obs.snapshot()
                                           : obs.snapshot_for(query.value().federation);
-        return make_reply(frame, reply_from_snapshot(*handle));
+        return make_reply(frame, reply_from_snapshot(*handle, query.value()));
       }
       case protocol::MessageType::QueryPlacement: {
         const Result<protocol::PlacementQuery> query = protocol::decode_placement_query(decoder);
@@ -804,7 +892,8 @@ Result<protocol::Frame> FederationCoordinator::Impl::dispatch(const protocol::Fr
   }
 
   if (frame.type == protocol::MessageType::Shutdown) {
-    shutdown_requested.store(true);
+    // The flag is set by the caller once this reply is on its way: the host stops the
+    // coordinator as soon as it sees the flag.
     protocol::ReplyPayload payload;
     payload.code = ErrorCode::Ok;
     payload.message = "shutdown acknowledged; the coordinator will stop after this reply";
@@ -816,12 +905,43 @@ Result<protocol::Frame> FederationCoordinator::Impl::dispatch(const protocol::Fr
                           std::string(protocol::to_string(frame.type)));
 }
 
+void FederationCoordinator::Impl::log_frame(const protocol::Frame& frame, const std::string& peer,
+                                            bool accepted) {
+  if (!config.log_path.empty()) {
+    log_line(frame_label(frame) + " from " + peer + (accepted ? " accepted" : " rejected"));
+  }
+}
+
+Result<protocol::Frame> FederationCoordinator::Impl::serve(const protocol::Frame& frame,
+                                                           const std::string& peer) {
+  try {
+    Result<protocol::Frame> reply = dispatch(frame, peer);
+    if (reply.ok()) {
+      const std::size_t limit =
+          protocol::is_query(frame.type)
+              ? std::min(config.bounds.max_frame_bytes, config.bounds.max_query_response_bytes)
+              : config.bounds.max_frame_bytes;
+      if (reply.value().payload.size() > limit) {
+        return make_error_reply(frame, ErrorCode::BoundExceeded,
+                                "the reply exceeds the configured response bound",
+                                std::to_string(reply.value().payload.size()) + " bytes, bound " +
+                                    std::to_string(limit));
+      }
+    }
+    return reply;
+  } catch (const std::exception& error) {
+    return make_error_reply(frame, ErrorCode::Internal,
+                            "the coordinator could not process this message", error.what());
+  }
+}
+
 FederationCoordinator::FederationCoordinator(CoordinatorConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
 
 FederationCoordinator::~FederationCoordinator() { const Status stopped = stop(); (void)stopped; }
 
 Status FederationCoordinator::start() {
+  const std::lock_guard<std::mutex> lifecycle(impl_->lifecycle_mutex);
   if (impl_->running.load()) {
     return Status::success();
   }
@@ -835,17 +955,24 @@ Status FederationCoordinator::start() {
   }
   impl_->coordinator_id = "coordinator-" + std::to_string(now_unix_nanos());
 
+  // The port comes first: a second coordinator that cannot have it must not touch the state.
+  Result<net::TcpListener> listener =
+      net::TcpListener::bind(impl_->config.bind_host, impl_->config.port, 64);
+  if (!listener.ok()) {
+    return listener.error();
+  }
   if (!impl_->config.state_path.empty()) {
     const Status loaded = load_state(impl_->config.state_path);
     if (!loaded.ok() && loaded.code() != ErrorCode::NotFound) {
       return loaded;
     }
-  }
-
-  Result<net::TcpListener> listener =
-      net::TcpListener::bind(impl_->config.bind_host, impl_->config.port, 64);
-  if (!listener.ok()) {
-    return listener.error();
+    // The epoch this incarnation serves under is stored before anyone sees it. Otherwise a
+    // crash before the next save would hand the same epoch to the next incarnation, which
+    // would then accept the traffic of this one.
+    const Status stored = save_state(impl_->config.state_path);
+    if (!stored.ok()) {
+      return stored;
+    }
   }
   impl_->listener = listener.take();
   impl_->stopping.store(false);
@@ -861,6 +988,9 @@ Status FederationCoordinator::start() {
           if (accepted.code() == ErrorCode::ConnectionClosed) {
             break;
           }
+          // The connection stays pending while the process is out of handles, so the next
+          // attempt fails at once as well. Wait instead of spinning.
+          sleep_millis(static_cast<unsigned>(impl_->config.poll_millis));
           continue;
         }
         if (!accepted.value().valid()) {
@@ -899,8 +1029,18 @@ Status FederationCoordinator::start() {
           }
         }
         auto finished = std::make_shared<std::atomic<bool>>(false);
-        impl_->connection_threads.push_back(Impl::ConnectionThread{std::thread([this, socket, peer, id, finished] {
-          const Status served = [&] {
+        const auto release = [this, socket, id] {
+          // The socket leaves the map before it is closed: stop() ends the connections it
+          // finds there from another thread.
+          std::lock_guard<std::mutex> lock(impl_->connections_mutex);
+          impl_->connections.erase(id);
+          impl_->connection_publishers.erase(id);
+          socket->close();
+          std::lock_guard<std::mutex> counters_lock(impl_->counters_mutex);
+          impl_->counters.active_connections = impl_->connections.size();
+        };
+        const auto connection = [this, socket, peer, id, finished, release] {
+          const auto serve_connection = [&] {
             protocol::FrameReader reader(*socket, impl_->config.bounds);
             for (;;) {
               if (impl_->stopping.load()) {
@@ -922,6 +1062,36 @@ Status FederationCoordinator::start() {
                 std::lock_guard<std::mutex> counters_lock(impl_->counters_mutex);
                 impl_->counters.frames_received += 1;
               }
+              const bool registers =
+                  frame.value().type == protocol::MessageType::RegisterPublisher;
+              const bool requests_shutdown =
+                  frame.value().type == protocol::MessageType::Shutdown;
+              std::optional<protocol::Frame> refusal;
+              if (!frame.value().is_request()) {
+                refusal = make_error_reply(frame.value(), ErrorCode::ProtocolViolation,
+                                           "frame is not a request");
+              } else if (registers) {
+                Decoder decoder(frame.value().payload.data(), frame.value().payload.size(),
+                                impl_->config.bounds.max_frame_bytes);
+                const Result<protocol::RegisterPublisherRequest> request =
+                    protocol::decode_register_publisher(decoder);
+                if (request.ok() &&
+                    !impl_->bind_publisher(id, request.value().context.publisher)) {
+                  refusal = make_error_reply(
+                      frame.value(), ErrorCode::BoundExceeded,
+                      "this publisher already holds the permitted number of connections");
+                }
+              }
+              if (refusal.has_value()) {
+                impl_->log_frame(frame.value(), peer, false);
+                const Result<std::vector<std::uint8_t>> image =
+                    protocol::encode_frame(*refusal, impl_->config.bounds);
+                if (!image.ok() ||
+                    !socket->write_all(image.value().data(), image.value().size()).ok()) {
+                  return Status::success();
+                }
+                continue;
+              }
               auto item = std::make_shared<Impl::WorkItem>();
               item->frame = std::move(frame.value());
               item->peer = peer;
@@ -940,6 +1110,7 @@ Status FederationCoordinator::start() {
                   std::lock_guard<std::mutex> counters_lock(impl_->counters_mutex);
                   impl_->counters.queue_rejections += 1;
                 }
+                impl_->log_frame(item->frame, peer, false);
                 const protocol::Frame refused = make_error_reply(
                     item->frame, ErrorCode::Backpressure,
                     "the coordinator ingest queue is full; this observation was refused and was NOT "
@@ -953,6 +1124,10 @@ Status FederationCoordinator::start() {
               }
               impl_->queue_cv.notify_one();
               Result<protocol::Frame> reply = completion.get();
+              if (registers &&
+                  (!reply.ok() || reply.value().type == protocol::MessageType::Failure)) {
+                impl_->unbind_publisher(id);
+              }
               if (!reply.ok()) {
                 const protocol::Frame refused =
                     make_error_reply(item->frame, reply.error().code(), reply.error().message(),
@@ -977,6 +1152,9 @@ Status FederationCoordinator::start() {
               }
               const Status written =
                   socket->write_all(image.value().data(), image.value().size());
+              if (requests_shutdown && reply.value().type == protocol::MessageType::Reply) {
+                impl_->shutdown_requested.store(true);
+              }
               if (!written.ok()) {
                 return Status::success();
               }
@@ -985,17 +1163,27 @@ Status FederationCoordinator::start() {
                 impl_->counters.frames_sent += 1;
               }
             }
-          }();
-          (void)served;
-          socket->close();
-          {
-            std::lock_guard<std::mutex> lock(impl_->connections_mutex);
-            impl_->connections.erase(id);
-            std::lock_guard<std::mutex> counters_lock(impl_->counters_mutex);
-            impl_->counters.active_connections = impl_->connections.size();
+          };
+          try {
+            const Status served = serve_connection();
+            (void)served;
+          } catch (const std::exception& error) {
+            impl_->log_line(std::string("connection ended: ") + error.what());
           }
+          release();
           finished->store(true);
-        }), finished});
+        };
+        try {
+          impl_->connection_threads.reserve(impl_->connection_threads.size() + 1);
+          impl_->connection_threads.push_back(
+              Impl::ConnectionThread{std::thread(connection), finished});
+        } catch (const std::exception& error) {
+          // No thread for this connection: refuse it and keep accepting.
+          impl_->log_line(std::string("connection refused: ") + error.what());
+          release();
+          std::lock_guard<std::mutex> counters_lock(impl_->counters_mutex);
+          impl_->counters.connections_rejected += 1;
+        }
       }
     });
   }
@@ -1018,7 +1206,9 @@ Status FederationCoordinator::start() {
           item = impl_->queue.front();
           impl_->queue.pop_front();
         }
-        Result<protocol::Frame> reply = impl_->dispatch(item->frame, item->peer);
+        Result<protocol::Frame> reply = impl_->serve(item->frame, item->peer);
+        impl_->log_frame(item->frame, item->peer,
+                         reply.ok() && reply.value().type != protocol::MessageType::Failure);
         item->completion.set_value(std::move(reply));
       }
     });
@@ -1028,7 +1218,7 @@ Status FederationCoordinator::start() {
     const Status written = write_text_file(
         impl_->config.ready_file, std::to_string(impl_->listener.port()));
     if (!written.ok()) {
-      const Status stopped = stop();
+      const Status stopped = impl_->stop_serving();
       (void)stopped;
       return written;
     }
@@ -1039,7 +1229,12 @@ Status FederationCoordinator::start() {
 }
 
 Status FederationCoordinator::stop() {
-  if (!impl_->running.load()) {
+  const std::lock_guard<std::mutex> lifecycle(impl_->lifecycle_mutex);
+  return impl_->stop_serving();
+}
+
+Status FederationCoordinator::Impl::stop_serving() {
+  if (!running.load()) {
     return Status::success();
   }
   // The flag is set under queue_mutex. An ingest worker tests it under that
@@ -1047,20 +1242,20 @@ Status FederationCoordinator::stop() {
   // below could fall between a worker's test and its wait, the notification was
   // lost, and the join further down waited for a worker that never woke.
   {
-    std::lock_guard<std::mutex> lock(impl_->queue_mutex);
-    impl_->stopping.store(true);
+    std::lock_guard<std::mutex> lock(queue_mutex);
+    stopping.store(true);
   }
-  impl_->listener.close();
-  impl_->queue_cv.notify_all();
+  queue_cv.notify_all();
 
-  // Release every connection thread that is blocked on a socket read by closing its
-  // socket. The threads then observe a closed connection and return normally.
+  // Release every connection thread that is blocked on its socket by ending the connection.
+  // The threads then observe a closed connection, return normally, and close their socket
+  // themselves: a handle closed from here could already belong to somebody else.
   {
-    std::lock_guard<std::mutex> lock(impl_->connections_mutex);
-    for (auto& entry : impl_->connections) {
-      entry.second->close();
-      std::lock_guard<std::mutex> counters_lock(impl_->counters_mutex);
-      impl_->counters.connections_closed_by_shutdown += 1;
+    std::lock_guard<std::mutex> lock(connections_mutex);
+    for (auto& entry : connections) {
+      entry.second->abort();
+      std::lock_guard<std::mutex> counters_lock(counters_mutex);
+      counters.connections_closed_by_shutdown += 1;
     }
   }
 
@@ -1085,28 +1280,29 @@ Status FederationCoordinator::stop() {
   for (;;) {
     std::shared_ptr<Impl::WorkItem> leftover;
     {
-      std::lock_guard<std::mutex> lock(impl_->queue_mutex);
-      if (impl_->queue.empty()) {
+      std::lock_guard<std::mutex> lock(queue_mutex);
+      if (queue.empty()) {
         break;
       }
-      leftover = impl_->queue.front();
-      impl_->queue.pop_front();
+      leftover = queue.front();
+      queue.pop_front();
     }
     leftover->completion.set_value(Error(ErrorCode::ShuttingDown,
                                         "the coordinator stopped before this observation was "
                                         "applied; it was NOT applied"));
   }
 
-  join_all(impl_->ingest_threads);
+  join_all(ingest_threads);
   // The accept threads add connection threads, so they finish first; the list is then
   // taken under its lock and joined without it.
-  join_all(impl_->accept_threads);
-  std::vector<Impl::ConnectionThread> connection_threads;
+  join_all(accept_threads);
+  listener.close();
+  std::vector<ConnectionThread> ended;
   {
-    std::lock_guard<std::mutex> threads_lock(impl_->connection_threads_mutex);
-    connection_threads.swap(impl_->connection_threads);
+    std::lock_guard<std::mutex> threads_lock(connection_threads_mutex);
+    ended.swap(connection_threads);
   }
-  for (Impl::ConnectionThread& entry : connection_threads) {
+  for (ConnectionThread& entry : ended) {
     if (entry.thread.joinable()) {
       if (entry.thread.get_id() == self) {
         entry.thread.detach();
@@ -1116,16 +1312,18 @@ Status FederationCoordinator::stop() {
     }
   }
 
-  if (!impl_->config.state_path.empty()) {
-    const Status saved = save_state(impl_->config.state_path);
+  Status saved = Status::success();
+  if (!config.state_path.empty()) {
+    saved = observatory->save_state(config.state_path);
     if (!saved.ok()) {
-      impl_->log_line("state save on shutdown failed: " + saved.error().to_string());
+      log_line("state save on shutdown failed: " + saved.error().to_string());
     }
   }
-  impl_->running.store(false);
-  impl_->stopping.store(false);
-  impl_->log_line("coordinator stopped");
-  return Status::success();
+  running.store(false);
+  stopping.store(false);
+  log_line("coordinator stopped");
+  // The threads are gone either way, but state that was not written is not a clean stop.
+  return saved;
 }
 
 bool FederationCoordinator::running() const noexcept { return impl_->running.load(); }
@@ -1159,7 +1357,12 @@ Result<protocol::Frame> FederationCoordinator::handle_frame(const protocol::Fram
   if (!frame.is_request()) {
     return Error(ErrorCode::ProtocolViolation, "frame is not a request");
   }
-  return impl_->dispatch(frame, peer);
+  Result<protocol::Frame> reply = impl_->serve(frame, peer);
+  if (frame.type == protocol::MessageType::Shutdown && reply.ok() &&
+      reply.value().type == protocol::MessageType::Reply) {
+    impl_->shutdown_requested.store(true);
+  }
+  return reply;
 }
 
 FederationCoordinator::Counters FederationCoordinator::counters() const {
@@ -1185,6 +1388,19 @@ std::string FederationCoordinator::stats_report() const {
 }
 
 namespace {
+
+/// Parse a whole decimal number within a range. "80x", "-1" and "" are not numbers.
+bool parse_number(const std::string& text, std::uint64_t low, std::uint64_t high,
+                  std::uint64_t& out) {
+  std::uint64_t value = 0;
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, value, 10);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || value < low || value > high) {
+    return false;
+  }
+  out = value;
+  return true;
+}
 
 void print_coordinator_usage() {
   std::printf(
@@ -1219,6 +1435,7 @@ int run_coordinator_main(int argc, char** argv) {
       return true;
     };
     std::string value;
+    std::uint64_t number = 0;
     if (flag == "--help" || flag == "-h") {
       print_coordinator_usage();
       return 0;
@@ -1233,12 +1450,11 @@ int run_coordinator_main(int argc, char** argv) {
         std::printf("fo-coordinator: --port requires a value\n");
         return 2;
       }
-      const long port = std::strtol(value.c_str(), nullptr, 10);
-      if (port < 0 || port > 65535) {
-        std::printf("fo-coordinator: --port is out of range\n");
+      if (!parse_number(value, 0, 65535, number)) {
+        std::printf("fo-coordinator: --port must be a number between 0 and 65535\n");
         return 2;
       }
-      config.port = static_cast<std::uint16_t>(port);
+      config.port = static_cast<std::uint16_t>(number);
     } else if (flag == "--state") {
       if (!next(value)) {
         std::printf("fo-coordinator: --state requires a value\n");
@@ -1256,13 +1472,21 @@ int run_coordinator_main(int argc, char** argv) {
         std::printf("fo-coordinator: --threads requires a value\n");
         return 2;
       }
-      config.worker_threads = static_cast<std::size_t>(std::strtoul(value.c_str(), nullptr, 10));
+      if (!parse_number(value, 1, 64, number)) {
+        std::printf("fo-coordinator: --threads must be a number between 1 and 64\n");
+        return 2;
+      }
+      config.worker_threads = static_cast<std::size_t>(number);
     } else if (flag == "--poll-ms") {
       if (!next(value)) {
         std::printf("fo-coordinator: --poll-ms requires a value\n");
         return 2;
       }
-      config.poll_millis = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
+      if (!parse_number(value, 1, 5000, number)) {
+        std::printf("fo-coordinator: --poll-ms must be a number between 1 and 5000\n");
+        return 2;
+      }
+      config.poll_millis = static_cast<int>(number);
     } else if (flag == "--admin-token") {
       if (!next(value)) {
         std::printf("fo-coordinator: --admin-token requires a value\n");
@@ -1274,7 +1498,12 @@ int run_coordinator_main(int argc, char** argv) {
         std::printf("fo-coordinator: --max-connections requires a value\n");
         return 2;
       }
-      config.max_connections = static_cast<std::size_t>(std::strtoul(value.c_str(), nullptr, 10));
+      if (!parse_number(value, 1, config.bounds.max_connections, number)) {
+        std::printf("fo-coordinator: --max-connections must be a number between 1 and %zu\n",
+                    config.bounds.max_connections);
+        return 2;
+      }
+      config.max_connections = static_cast<std::size_t>(number);
     } else if (flag == "--no-fence") {
       config.allow_fence = false;
     } else if (flag == "--log") {
@@ -1314,13 +1543,20 @@ int run_coordinator_main(int argc, char** argv) {
     sleep_millis(50);
   }
 
+  Status reported = Status::success();
   if (!stats_file.empty()) {
-    const Status written = write_text_file(stats_file, coordinator.stats_report());
-    (void)written;
+    reported = write_text_file(stats_file, coordinator.stats_report());
+    if (!reported.ok()) {
+      std::printf("fo-coordinator: could not write the stats file: %s\n",
+                  reported.error().to_string().c_str());
+    }
   }
   const Status stopped = coordinator.stop();
   if (!stopped.ok()) {
     std::printf("fo-coordinator: shutdown reported %s\n", stopped.error().to_string().c_str());
+    return 5;
+  }
+  if (!reported.ok()) {
     return 5;
   }
   std::printf("fo-coordinator: stopped cleanly\n");

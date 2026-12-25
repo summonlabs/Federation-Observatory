@@ -2,6 +2,8 @@
 //
 // Structured capability keys, typed values, and tri-state requirement evaluation.
 
+#include <limits>
+
 #include "federation_observatory/capability.hpp"
 #include "harness.hpp"
 
@@ -169,4 +171,20 @@ FO_TEST(capability, version_ordering) {
   FO_CHECK_EQ(FO_UNWRAP(parse_version("12.4.1")).size(), 3u);
   FO_CHECK(!parse_version("").ok());
   FO_CHECK(!parse_version("12.x").ok());
+}
+
+FO_TEST(capability, a_value_that_is_not_a_number_satisfies_nothing) {
+  CapabilitySet published;
+  FO_CHECK(published
+               .put(entry(CapabilityKey::MemoryBandwidthGbps,
+                          CapabilityValue::number(std::numeric_limits<double>::quiet_NaN())))
+               .ok());
+  for (const CapabilityComparator comparator :
+       {CapabilityComparator::AtLeast, CapabilityComparator::AtMost, CapabilityComparator::Equals,
+        CapabilityComparator::NotEquals}) {
+    FO_CHECK(evaluate_requirement(requirement(CapabilityKey::MemoryBandwidthGbps, comparator,
+                                              CapabilityValue::number(100.0)),
+                                  published)
+                 .satisfied == Tri::Unknown);
+  }
 }

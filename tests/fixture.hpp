@@ -32,6 +32,15 @@ inline void require_applied(const fo::Result<fo::IngestResult>& result, const ch
   }
 }
 
+/// The smallest valid site record.
+[[nodiscard]] inline fo::SiteRecord site_record(const char* id, const fo::FederationId& federation) {
+  fo::SiteRecord site;
+  site.id = fo::SiteId::unchecked(id);
+  site.generation = fo::SiteGeneration{1};
+  site.federation = federation;
+  return site;
+}
+
 /// A publisher identity plus a monotonically increasing sequence counter.
 struct Publisher {
   /// A publisher owns exactly one ordered stream, so its sequence counter is guarded: two

@@ -195,3 +195,23 @@ FO_TEST(fragmentation, deterministic) {
   FO_CHECK_EQ(first.digest(), second.digest());
   FO_CHECK_EQ(first.render(), second.render());
 }
+
+// A registered domain names its members; a member that does not repeat the domain in its
+// own record still belongs to it.
+FO_TEST(fragmentation, members_of_a_registered_domain_form_one_group) {
+  fo::FederationObservatory observatory;
+  fixture::World world(observatory);
+  FO_REQUIRE(world.build(4, 1).ok());
+  publish_workload(world, 8);
+  FO_REQUIRE(analyse(world).legal_domain_count == 0);
+  fo::DomainRecord domain;
+  domain.id = fo::DomainId::unchecked("domain-pair");
+  domain.kind = fo::DomainKind::Cluster;
+  domain.federation = world.publisher().federation;
+  domain.clusters = {world.clusters()[0], world.clusters()[1]};
+  FO_REQUIRE(observatory.register_domain(world.publisher().next(), domain).ok());
+  const fo::FragmentationFinding finding = analyse(world);
+  FO_CHECK_EQ(finding.largest_legal_group, 8u);
+  FO_CHECK_EQ(finding.legal_domain_count, 1u);
+  FO_CHECK(finding.classification == fo::FragmentationClass::None);
+}

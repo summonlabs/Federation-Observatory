@@ -4,6 +4,10 @@
 // counter, one boot identity. It never re-uses a sequence number and never re-uses a
 // boot identity, which is what makes publisher death and reincarnation observable.
 
+#include <charconv>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -256,6 +260,21 @@ void print_usage() {
       "  --verbose                print each step to stdout\n");
 }
 
+/// Parse a whole decimal number within a range. "80x", "-1" and "" are not numbers.
+Result<std::uint64_t> parse_number(const std::string& flag, const std::string& text,
+                                   std::uint64_t low, std::uint64_t high) {
+  std::uint64_t value = 0;
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, value, 10);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || value < low || value > high) {
+    return Error(ErrorCode::InvalidArgument,
+                 flag + " must be a number between " + std::to_string(low) + " and " +
+                     std::to_string(high),
+                 text);
+  }
+  return value;
+}
+
 Result<PublisherOptions> parse_args(int argc, char** argv) {
   PublisherOptions options;
   for (int i = 1; i < argc; ++i) {
@@ -276,11 +295,9 @@ Result<PublisherOptions> parse_args(int argc, char** argv) {
       options.config.host = value;
     } else if (flag == "--port") {
       if (!next(value)) return Error(ErrorCode::InvalidArgument, "--port requires a value");
-      const long port = std::strtol(value.c_str(), nullptr, 10);
-      if (port <= 0 || port > 65535) {
-        return Error(ErrorCode::InvalidArgument, "--port is out of range", value);
-      }
-      options.config.port = static_cast<std::uint16_t>(port);
+      const Result<std::uint64_t> port = parse_number(flag, value, 1, 65535);
+      if (!port.ok()) return port.error();
+      options.config.port = static_cast<std::uint16_t>(port.value());
     } else if (flag == "--publisher") {
       if (!next(value)) return Error(ErrorCode::InvalidArgument, "--publisher requires a value");
       const Result<PublisherId> id = PublisherId::parse(value);
@@ -288,7 +305,9 @@ Result<PublisherOptions> parse_args(int argc, char** argv) {
       options.config.publisher = id.value();
     } else if (flag == "--boot") {
       if (!next(value)) return Error(ErrorCode::InvalidArgument, "--boot requires a value");
-      options.config.boot = BootGeneration{static_cast<std::uint64_t>(std::strtoull(value.c_str(), nullptr, 10))};
+      const Result<std::uint64_t> boot = parse_number(flag, value, 1, UINT64_MAX);
+      if (!boot.ok()) return boot.error();
+      options.config.boot = BootGeneration{boot.value()};
     } else if (flag == "--federation") {
       if (!next(value)) return Error(ErrorCode::InvalidArgument, "--federation requires a value");
       const Result<FederationId> id = FederationId::parse(value);
@@ -299,7 +318,9 @@ Result<PublisherOptions> parse_args(int argc, char** argv) {
       options.id_prefix = value;
     } else if (flag == "--seed") {
       if (!next(value)) return Error(ErrorCode::InvalidArgument, "--seed requires a value");
-      options.seed = std::strtoull(value.c_str(), nullptr, 10);
+      const Result<std::uint64_t> seed = parse_number(flag, value, 0, UINT64_MAX);
+      if (!seed.ok()) return seed.error();
+      options.seed = seed.value();
     } else if (flag == "--steps") {
       if (!next(value)) return Error(ErrorCode::InvalidArgument, "--steps requires a value");
       std::string current;
@@ -352,6 +373,14 @@ int run_publisher_main(int argc, char** argv) {
     return 2;
   }
   const PublisherOptions& options = parsed.value();
+  // A misspelled step is a usage error, found before anything has been published.
+  for (const std::string& name : options.steps) {
+    const Result<SyntheticStep> step = parse_step(name);
+    if (!step.ok()) {
+      std::printf("fo-publisher: %s\n", step.error().to_string().c_str());
+      return 2;
+    }
+  }
 
   Result<ObservationPublisher> publisher = ObservationPublisher::connect(options.config);
   if (!publisher.ok()) {

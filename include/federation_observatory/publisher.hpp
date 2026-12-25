@@ -18,7 +18,7 @@ struct FO_API PublisherConfig {
   std::string host = "127.0.0.1";
   std::uint16_t port = 0;
   PublisherId publisher{"publisher"};
-  /// Fresh per process incarnation. A restarted publisher must present a new value.
+  /// Fresh per process incarnation. A restarted publisher must present a higher value.
   BootGeneration boot{1};
   FederationId federation{"federation"};
   FederationGeneration federation_generation{1};

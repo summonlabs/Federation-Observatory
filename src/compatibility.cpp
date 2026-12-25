@@ -439,6 +439,32 @@ CompatibilityAssessment assess_compatibility(const CompatibilityInputs& inputs) 
       break;
   }
 
+  // The accelerator class itself, when the workload names the ones it accepts.
+  if (inputs.workload != nullptr && !inputs.workload->acceptable_accelerator_classes.empty()) {
+    const std::vector<AcceleratorClassId>& acceptable =
+        inputs.workload->acceptable_accelerator_classes;
+    std::vector<std::string> names;
+    for (const AcceleratorClassId& id : acceptable) {
+      names.push_back(id.value());
+    }
+    const std::string requirement = join_strings(names, ",");
+    if (inputs.accelerator_class == nullptr) {
+      builder.add(CompatibilitySubject::WorkloadAccelerator, requirement, "UNKNOWN",
+                  CompatibilityOutcome::UnknownCompatibility,
+                  "the target publishes no accelerator class");
+    } else if (std::find(acceptable.begin(), acceptable.end(), inputs.accelerator_class->id) ==
+               acceptable.end()) {
+      builder.add(CompatibilitySubject::WorkloadAccelerator, requirement,
+                  inputs.accelerator_class->id.value(),
+                  CompatibilityOutcome::IncompatibleArchitecture,
+                  "the target has none of the accelerator classes this workload accepts");
+    } else {
+      builder.add(CompatibilitySubject::WorkloadAccelerator, requirement,
+                  inputs.accelerator_class->id.value(), CompatibilityOutcome::Compatible,
+                  "the target has an accelerator class this workload accepts");
+    }
+  }
+
   // 2. Artifact against accelerator architecture.
   if (inputs.artifact != nullptr && is_code_bearing(inputs.artifact->kind)) {
     if (inputs.artifact->target_architectures.empty()) {

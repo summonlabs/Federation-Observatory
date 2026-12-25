@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,12 @@ std::string format_double(double value) {
   }
   const bool negative = value < 0;
   const double magnitude = negative ? -value : value;
+  if (magnitude >= 18446744073709551616.0) {
+    // Beyond the unsigned range the conversions below are undefined.
+    char text[40];
+    std::snprintf(text, sizeof(text), "%.6e", value);
+    return std::string(text);
+  }
   const double integral = std::floor(magnitude);
   if (magnitude == integral && magnitude < 1.0e15) {
     const std::string text = std::to_string(static_cast<std::uint64_t>(integral));
@@ -62,6 +69,9 @@ Comparison compare_numeric_pairs(const CapabilityValue& a, const CapabilityValue
     if (b.is_integral() || b.is_number()) {
       const double av = a.is_number() ? a.as_number(0.0) : static_cast<double>(a.as_integer(0));
       const double bv = b.is_number() ? b.as_number(0.0) : static_cast<double>(b.as_integer(0));
+      if (std::isnan(av) || std::isnan(bv)) {
+        return Comparison{};  // Not a number orders with nothing; it must not count as equal.
+      }
       return Comparison{true, av < bv ? -1 : (av > bv ? 1 : 0)};
     }
   }

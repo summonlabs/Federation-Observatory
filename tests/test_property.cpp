@@ -3,6 +3,7 @@
 // Seeded randomized property tests. Every iteration reports its seed and reproduction
 // data so that a failure can be replayed exactly.
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -63,8 +64,7 @@ struct RandomFederation {
     FO_REQUIRE(observatory.register_federation(publisher.next(), federation).ok());
     FO_REQUIRE(observatory
                    .register_site(publisher.next(),
-                                  fo::SiteRecord{fo::SiteId::unchecked("site-0"),
-                                                 fo::SiteGeneration{1}, publisher.federation})
+                                  fixture::site_record("site-0", publisher.federation))
                    .ok());
 
     for (int f = 0; f < 2; ++f) {

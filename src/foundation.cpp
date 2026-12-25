@@ -629,6 +629,7 @@ Status Bounds::validate() const {
       {max_connections_per_publisher, 1, 1024, "max_connections_per_publisher"},
       {max_outstanding_requests_per_connection, 1, 65536,
        "max_outstanding_requests_per_connection"},
+      {max_pools_per_cluster, 1, bounds::kMaxPoolsPerCluster, "max_pools_per_cluster"},
   };
   for (const RangeCheck& check : ranges) {
     const Status s = check_bound_range(check.value, check.low, check.high, check.name);
@@ -712,6 +713,7 @@ std::string render_bounds(const Bounds& bounds) {
   row("max_connections_per_publisher", bounds.max_connections_per_publisher);
   row("max_outstanding_requests_per_connection", bounds.max_outstanding_requests_per_connection);
   row("max_history_per_federation", bounds.max_history_per_federation);
+  row("max_pools_per_cluster", bounds.max_pools_per_cluster);
   return render_table({"bound", "value"}, rows, "");
 }
 

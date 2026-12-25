@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "federation_observatory/protocol.hpp"
@@ -133,6 +134,17 @@ Result<PublicationContext> decode_publication_context(Decoder& in) {
   return context;
 }
 
+/// A payload is exactly one message. Bytes behind it mean that the sender and this decoder
+/// disagree about what was said.
+template <class Message>
+Result<Message> complete(const Decoder& in, Message value) {
+  if (!in.exhausted()) {
+    return Error(ErrorCode::ProtocolViolation, "message carries trailing bytes",
+                 std::to_string(in.remaining()));
+  }
+  return value;
+}
+
 }  // namespace
 
 std::string_view to_string(MessageType type) noexcept {
@@ -239,21 +251,18 @@ Result<std::vector<std::uint8_t>> encode_frame(const Frame& frame, const Bounds&
     return Error(ErrorCode::OversizedPayload, "outgoing frame payload exceeds the frame bound",
                  std::to_string(frame.payload.size()));
   }
-  std::vector<std::uint8_t> image(kFrameHeaderSize + frame.payload.size(), 0);
-  std::memcpy(image.data(), kProtocolMagic, sizeof(kProtocolMagic));
-  write_u16(image.data() + 4, static_cast<std::uint16_t>(kProtocolVersion));
-  write_u16(image.data() + 6, static_cast<std::uint16_t>(frame.type));
-  image[8] = frame.flags;
-  image[9] = 0;
-  image[10] = 0;
-  image[11] = 0;
-  write_u64(image.data() + 12, frame.request_id);
-  write_u32(image.data() + 20, static_cast<std::uint32_t>(frame.payload.size()));
-  write_u32(image.data() + 24,
-            crc32(frame.payload.data(), frame.payload.size()));
-  if (!frame.payload.empty()) {
-    std::memcpy(image.data() + kFrameHeaderSize, frame.payload.data(), frame.payload.size());
-  }
+  std::uint8_t header[kFrameHeaderSize] = {};
+  std::memcpy(header, kProtocolMagic, sizeof(kProtocolMagic));
+  write_u16(header + 4, static_cast<std::uint16_t>(kProtocolVersion));
+  write_u16(header + 6, static_cast<std::uint16_t>(frame.type));
+  header[8] = frame.flags;
+  write_u64(header + 12, frame.request_id);
+  write_u32(header + 20, static_cast<std::uint32_t>(frame.payload.size()));
+  write_u32(header + 24, crc32(frame.payload.data(), frame.payload.size()));
+  std::vector<std::uint8_t> image;
+  image.reserve(kFrameHeaderSize + frame.payload.size());
+  image.insert(image.end(), header, header + kFrameHeaderSize);
+  image.insert(image.end(), frame.payload.begin(), frame.payload.end());
   return image;
 }
 
@@ -379,7 +388,7 @@ Result<HelloRequest> decode_hello(Decoder& in) {
     return Error(ErrorCode::UnsupportedVersion, "unsupported protocol version",
                  std::to_string(value.protocol));
   }
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const HelloReply& value) {
@@ -403,7 +412,7 @@ Result<HelloReply> decode_hello_reply(Decoder& in) {
   Result<std::string> id = in.str();
   if (!id.ok()) return id.error();
   value.coordinator_id = id.take();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const RegisterPublisherRequest& value) {
@@ -419,7 +428,7 @@ Result<RegisterPublisherRequest> decode_register_publisher(Decoder& in) {
   Result<std::string> role = in.str();
   if (!role.ok()) return role.error();
   value.role = role.take();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const PublicationAck& value) {
@@ -453,7 +462,7 @@ Result<PublicationAck> decode_publication_ack(Decoder& in) {
   Result<std::uint64_t> gap = in.u64();
   if (!gap.ok()) return gap.error();
   value.sequence_gap = gap.value();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const ReplyPayload& value) {
@@ -520,7 +529,7 @@ Result<ReplyPayload> decode_reply(Decoder& in) {
     }
     value.rows.push_back(std::move(row));
   }
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const FenceRequest& value) {
@@ -547,7 +556,7 @@ Result<FenceRequest> decode_fence(Decoder& in) {
   Result<std::string> token = in.str();
   if (!token.ok()) return token.error();
   value.token = token.take();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const RetireClusterRequest& value) {
@@ -574,7 +583,7 @@ Result<RetireClusterRequest> decode_retire_cluster(Decoder& in) {
   Result<std::string> reason = in.str();
   if (!reason.ok()) return reason.error();
   value.reason = reason.take();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const MigrationStageRequest& value) {
@@ -608,7 +617,7 @@ Result<MigrationStageRequest> decode_migration_stage(Decoder& in) {
   Result<std::string> detail = in.str();
   if (!detail.ok()) return detail.error();
   value.detail = detail.take();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const CapabilityPublicationRequest& value) {
@@ -639,7 +648,7 @@ Result<CapabilityPublicationRequest> decode_capability_publication(Decoder& in) 
   Result<CapabilitySet> capabilities = codec::decode_capability_set(in, kMaxCapabilityEntriesPerPublication);
   if (!capabilities.ok()) return capabilities.error();
   value.capabilities = capabilities.take();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const CapacityPublicationRequest& value) {
@@ -681,7 +690,7 @@ Result<CapacityPublicationRequest> decode_capacity_publication(Decoder& in) {
     if (!pool.ok()) return pool.error();
     value.pools.push_back(pool.take());
   }
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const SnapshotQuery& value) {
@@ -704,7 +713,7 @@ Result<SnapshotQuery> decode_snapshot_query(Decoder& in) {
   Result<bool> include_history = in.boolean();
   if (!include_history.ok()) return include_history.error();
   value.include_history = include_history.value();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const PlacementQuery& value) {
@@ -730,7 +739,7 @@ Result<PlacementQuery> decode_placement_query(Decoder& in) {
   Result<bool> latest = in.boolean();
   if (!latest.ok()) return latest.error();
   value.latest_by_workload = latest.value();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const RejectionQuery& value) {
@@ -752,7 +761,7 @@ Result<RejectionQuery> decode_rejection_query(Decoder& in) {
     return Error(ErrorCode::ProtocolViolation, "rejection query carries a malformed cluster id");
   }
   value.candidate = ClusterId::unchecked(candidate.take());
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const StrandedQuery& value) {
@@ -800,7 +809,7 @@ Result<StrandedQuery> decode_stranded_query(Decoder& in) {
   Result<bool> include_stale = in.boolean();
   if (!include_stale.ok()) return include_stale.error();
   value.request.include_stale = include_stale.value();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const FragmentationQuery& value) {
@@ -831,7 +840,7 @@ Result<FragmentationQuery> decode_fragmentation_query(Decoder& in) {
                  "fragmentation query carries an invalid resource kind");
   }
   value.kind = static_cast<ResourceKind>(kind.value());
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const CompatibilityQuery& value) {
@@ -853,7 +862,7 @@ Result<CompatibilityQuery> decode_compatibility_query(Decoder& in) {
     return Error(ErrorCode::ProtocolViolation, "compatibility query carries a malformed workload");
   }
   value.workload = WorkloadId::unchecked(workload.take());
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const PortabilityQuery& value) {
@@ -879,7 +888,7 @@ Result<PortabilityQuery> decode_portability_query(Decoder& in) {
   Result<bool> evaluate = in.boolean();
   if (!evaluate.ok()) return evaluate.error();
   value.evaluate = evaluate.value();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const MigrationQuery& value) { out.str(value.migration.value()); }
@@ -892,7 +901,7 @@ Result<MigrationQuery> decode_migration_query(Decoder& in) {
     return Error(ErrorCode::ProtocolViolation, "migration query carries a malformed migration id");
   }
   value.migration = MigrationId::unchecked(migration.take());
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const MismatchQuery& value) {
@@ -947,7 +956,7 @@ Result<MismatchQuery> decode_mismatch_query(Decoder& in) {
   Result<bool> include_stale = in.boolean();
   if (!include_stale.ok()) return include_stale.error();
   value.request.include_stale = include_stale.value();
-  return value;
+  return complete(in, std::move(value));
 }
 
 void encode(Encoder& out, const DriftQuery& value) {
@@ -1146,7 +1155,7 @@ Result<DriftQuery> decode_drift_query(Decoder& in) {
                    valid.error().message());
     }
   }
-  return value;
+  return complete(in, std::move(value));
 }
 
 #define FO_ENCODE_PUBLICATION_BOILERPLATE(RecordType, EncodeFn)                 \
@@ -1184,7 +1193,7 @@ FO_ENCODE_PUBLICATION_BOILERPLATE(PortabilityAssessment, encode_portability)
     if (!record.ok()) {                                                               \
       return record.error();                                                          \
     }                                                                                 \
-    return record.take();                                                             \
+    return complete(in, record.take());                                               \
   }
 
 FO_DECODE_PUBLICATION_BOILERPLATE(FederationRecord, decode_federation)

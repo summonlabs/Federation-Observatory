@@ -12,9 +12,11 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "federation_observatory/explanation.hpp"
@@ -28,9 +30,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <io.h>
 #include <windows.h>
 #else
-#include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace fo {
@@ -326,7 +330,7 @@ Status DurableState::validate(const Bounds& bounds) const {
                   cluster.id.value());
     }
     if (std::none_of(sites.begin(), sites.end(),
-                     [&cluster](const SiteRecord& s) { return s.id == cluster.site; })) {
+                     [&cluster](const SiteRecord& site) { return site.id == cluster.site; })) {
       return fail(ErrorCode::CorruptState, "cluster references an unknown site", cluster.id.value());
     }
   }
@@ -344,6 +348,64 @@ Status DurableState::validate(const Bounds& bounds) const {
         return fail(ErrorCode::CorruptState, "cluster references an unknown runtime",
                     cluster.id.value() + " " + id.value());
       }
+    }
+  }
+  const auto all_valid = [](const auto& collection, const char* what) -> Status {
+    for (const auto& record : collection) {
+      const Status v = record.validate();
+      if (!v.ok()) {
+        return fail(ErrorCode::CorruptState, std::string("invalid ") + what + " record",
+                    v.error().to_string());
+      }
+    }
+    return Status::success();
+  };
+  s = all_valid(accelerator_classes, "accelerator class");
+  if (!s.ok()) return s;
+  s = all_valid(runtimes, "runtime");
+  if (!s.ok()) return s;
+  s = all_valid(backends, "backend");
+  if (!s.ok()) return s;
+  s = all_valid(domains, "domain");
+  if (!s.ok()) return s;
+  s = all_valid(policies, "policy");
+  if (!s.ok()) return s;
+  s = all_valid(artifacts, "artifact");
+  if (!s.ok()) return s;
+  s = all_valid(workload_classes, "workload class");
+  if (!s.ok()) return s;
+  const auto known = [](const auto& collection, const auto& id) {
+    return std::any_of(collection.begin(), collection.end(),
+                       [&id](const auto& record) { return record.id == id; });
+  };
+  for (const BackendRecord& backend : backends) {
+    if (!known(runtimes, backend.runtime)) {
+      return fail(ErrorCode::CorruptState, "backend references an unknown runtime",
+                  backend.id.value() + " " + backend.runtime.value());
+    }
+  }
+  for (const DomainRecord& domain : domains) {
+    if (!known(federations, domain.federation)) {
+      return fail(ErrorCode::CorruptState, "domain references an unknown federation",
+                  domain.id.value());
+    }
+    for (const ClusterId& id : domain.clusters) {
+      if (!known(clusters, id)) {
+        return fail(ErrorCode::CorruptState, "domain references an unknown cluster",
+                    domain.id.value() + " " + id.value());
+      }
+    }
+  }
+  for (const ClusterRecord& cluster : clusters) {
+    for (const BackendId& id : cluster.backends) {
+      if (!known(backends, id)) {
+        return fail(ErrorCode::CorruptState, "cluster references an unknown backend",
+                    cluster.id.value() + " " + id.value());
+      }
+    }
+    if (!cluster.domain.empty() && !known(domains, cluster.domain)) {
+      return fail(ErrorCode::CorruptState, "cluster references an unknown domain",
+                  cluster.id.value() + " " + cluster.domain.value());
     }
   }
   for (const WorkloadRecord& workload : workloads) {
@@ -422,6 +484,28 @@ Status DurableState::validate(const Bounds& bounds) const {
         })) {
       return fail(ErrorCode::CorruptState, "portability record references an unknown workload",
                   assessment.workload.value());
+    }
+    if (!known(clusters, assessment.destination)) {
+      return fail(ErrorCode::CorruptState,
+                  "portability record references an unknown destination cluster",
+                  assessment.workload.value() + " " + assessment.destination.value());
+    }
+  }
+  {
+    std::vector<std::pair<WorkloadId, ClusterId>> pairs;
+    pairs.reserve(portability.size());
+    for (const PortabilityAssessment& assessment : portability) {
+      pairs.emplace_back(assessment.workload, assessment.destination);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    if (std::adjacent_find(pairs.begin(), pairs.end()) != pairs.end()) {
+      return fail(ErrorCode::CorruptState, "duplicate portability record");
+    }
+  }
+  for (const PublisherWatermark& watermark : publisher_watermarks) {
+    if (watermark.publisher.empty() || !watermark.boot.is_set()) {
+      return fail(ErrorCode::CorruptState, "publisher watermark names no boot identity",
+                  watermark.publisher.value());
     }
   }
 
@@ -533,21 +617,25 @@ Result<std::vector<std::uint8_t>> encode_durable_state(const DurableState& state
     return payload.error();
   }
   const std::vector<std::uint8_t>& body = payload.bytes();
-  if (body.size() > bounds.max_persistence_bytes) {
+  // The loader applies the bound to the whole file, header included.
+  if (body.size() + kStateHeaderSize > bounds.max_persistence_bytes) {
     return Error(ErrorCode::BoundExceeded, "durable state exceeds the configured persistence bound",
                  std::to_string(body.size()));
   }
 
-  std::vector<std::uint8_t> image(kStateHeaderSize + body.size(), 0);
-  std::memcpy(image.data(), kStateMagic, sizeof(kStateMagic));
-  write_u32(image.data() + 8, kStateFormatVersion);
-  write_u32(image.data() + 12, kStateFlagsNone);
-  write_u64(image.data() + 16, static_cast<std::uint64_t>(body.size()));
-  write_u32(image.data() + 24, crc32(body.data(), body.size()));
-  write_u32(image.data() + 28, 0);
-  write_u64(image.data() + 32, normalized.save_sequence);
-  write_u64(image.data() + 40, normalized.written_by_epoch.value());
-  std::memcpy(image.data() + kStateHeaderSize, body.data(), body.size());
+  std::uint8_t header[kStateHeaderSize] = {};
+  std::memcpy(header, kStateMagic, sizeof(kStateMagic));
+  write_u32(header + 8, kStateFormatVersion);
+  write_u32(header + 12, kStateFlagsNone);
+  write_u64(header + 16, static_cast<std::uint64_t>(body.size()));
+  write_u32(header + 24, crc32(body.data(), body.size()));
+  write_u32(header + 28, 0);
+  write_u64(header + 32, normalized.save_sequence);
+  write_u64(header + 40, normalized.written_by_epoch.value());
+  std::vector<std::uint8_t> image;
+  image.reserve(kStateHeaderSize + body.size());
+  image.insert(image.end(), header, header + kStateHeaderSize);
+  image.insert(image.end(), body.begin(), body.end());
   return image;
 }
 
@@ -727,8 +815,29 @@ Result<DurableState> decode_durable_state(const std::uint8_t* data, std::size_t 
   return state;
 }
 
+namespace {
+
+/// Open a file. On Windows a scanner may hold a file for a moment after it was written; that
+/// is no reason to fail a save or to report the state as unreadable.
+std::FILE* open_file(const std::string& path, const char* mode) {
+  std::FILE* file = std::fopen(path.c_str(), mode);
+#ifdef _WIN32
+  for (int attempt = 0; file == nullptr && attempt < 100; ++attempt) {
+    const DWORD error = ::GetLastError();
+    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) {
+      break;
+    }
+    ::Sleep(10);
+    file = std::fopen(path.c_str(), mode);
+  }
+#endif
+  return file;
+}
+
+}  // namespace
+
 Status write_file(const std::string& path, const std::uint8_t* data, std::size_t length) {
-  std::FILE* file = std::fopen(path.c_str(), "wb");
+  std::FILE* file = open_file(path, "wb");
   if (file == nullptr) {
     return fail(ErrorCode::Internal, "could not open file for writing", path);
   }
@@ -736,7 +845,15 @@ Status write_file(const std::string& path, const std::uint8_t* data, std::size_t
   if (length != 0) {
     written = std::fwrite(data, 1, length, file);
   }
-  const int flush_result = std::fflush(file);
+  int flush_result = std::fflush(file);
+  if (flush_result == 0) {
+    // The bytes must be on the device before a rename makes this file the state.
+#ifdef _WIN32
+    flush_result = ::_commit(::_fileno(file));
+#else
+    flush_result = ::fsync(::fileno(file));
+#endif
+  }
   const int close_result = std::fclose(file);
   if (written != length || flush_result != 0 || close_result != 0) {
     return fail(ErrorCode::Internal, "could not write the complete file", path);
@@ -745,9 +862,13 @@ Status write_file(const std::string& path, const std::uint8_t* data, std::size_t
 }
 
 Result<std::vector<std::uint8_t>> read_file_bounded(const std::string& path, std::size_t max_bytes) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
+  std::FILE* file = open_file(path, "rb");
   if (file == nullptr) {
-    return Error(ErrorCode::NotFound, "could not open file for reading", path);
+    // Only a file that does not exist is missing. One that cannot be opened may hold state.
+    if (errno == ENOENT) {
+      return Error(ErrorCode::NotFound, "file does not exist", path);
+    }
+    return Error(ErrorCode::Internal, "could not open file for reading", path);
   }
   std::vector<std::uint8_t> buffer;
   std::uint8_t chunk[64 * 1024];
@@ -774,25 +895,47 @@ Result<std::vector<std::uint8_t>> read_file_bounded(const std::string& path, std
 
 Status atomic_replace_file(const std::string& from, const std::string& to) {
 #ifdef _WIN32
-  if (::MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ==
-      0) {
-    return fail(ErrorCode::Internal, "atomic replace failed",
-                from + " -> " + to + " (windows error " + std::to_string(::GetLastError()) + ")");
+  // A scanner or a reader that has the target open for a moment makes the replacement fail
+  // with a sharing error; that is not a failed save.
+  for (int attempt = 0;; ++attempt) {
+    if (::MoveFileExA(from.c_str(), to.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+      return Status::success();
+    }
+    const DWORD error = ::GetLastError();
+    const bool shared = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION;
+    if (!shared || attempt >= 100) {
+      return fail(ErrorCode::Internal, "atomic replace failed",
+                  from + " -> " + to + " (windows error " + std::to_string(error) + ")");
+    }
+    ::Sleep(10);
   }
-  return Status::success();
 #else
   if (::rename(from.c_str(), to.c_str()) != 0) {
     return fail(ErrorCode::Internal, "atomic replace failed", from + " -> " + to);
+  }
+  // The new name is durable only once its directory is.
+  const std::size_t slash = to.find_last_of('/');
+  const std::string directory =
+      slash == std::string::npos ? std::string(".") : to.substr(0, slash == 0 ? 1 : slash);
+  const int descriptor = ::open(directory.c_str(), O_RDONLY);
+  if (descriptor < 0) {
+    return fail(ErrorCode::Internal, "could not open the state directory", directory);
+  }
+  const int synced = ::fsync(descriptor);
+  ::close(descriptor);
+  if (synced != 0) {
+    return fail(ErrorCode::Internal, "could not flush the state directory", directory);
   }
   return Status::success();
 #endif
 }
 
 Status remove_file_if_present(const std::string& path) {
-  if (std::remove(path.c_str()) == 0) {
+  if (std::remove(path.c_str()) == 0 || errno == ENOENT) {
     return Status::success();
   }
-  return Status::success();
+  return fail(ErrorCode::Internal, "could not remove file", path);
 }
 
 Status save_durable_state(const DurableState& state, const std::string& path, const Bounds& bounds) {
